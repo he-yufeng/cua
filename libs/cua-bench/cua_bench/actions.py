@@ -1,6 +1,6 @@
 import ast
 import re
-from typing import Any, Dict, Union
+from typing import Any, Dict, Optional, Union
 
 from cua_bench.types import (
     Action,
@@ -30,6 +30,10 @@ def _parse_literal(value: str) -> Any:
         raise ValueError(f"Invalid action literal: {value}") from error
 
 
+def _optional_int(value: str) -> Optional[int]:
+    return None if value == "None" else int(value)
+
+
 # Patterns for repr format: ClickAction(x=100, y=200)
 _REPR_PATTERNS = {
     # Mouse click actions
@@ -53,6 +57,15 @@ _REPR_PATTERNS = {
     ),
     r"MoveToAction\(x=(\d+),\s*y=(\d+)\)": lambda m: MoveToAction(x=int(m[0]), y=int(m[1])),
     # Scroll actions
+    r"ScrollAction\(direction=['\"](\w+)['\"]\,\s*amount=(\d+),\s*x=(None|-?\d+),\s*y=(None|-?\d+),\s*clicks=(None|-?\d+)\)": lambda m: (
+        ScrollAction(
+            direction=m[0],
+            amount=int(m[1]),
+            x=_optional_int(m[2]),
+            y=_optional_int(m[3]),
+            clicks=_optional_int(m[4]),
+        )
+    ),
     r"ScrollAction\(direction=['\"](\w+)['\"]\,\s*amount=(\d+)\)": lambda m: ScrollAction(
         direction=m[0], amount=int(m[1])
     ),
@@ -239,7 +252,14 @@ def action_to_dict(action: Action) -> Dict[str, Any]:
             "duration": action.duration,
         }
     elif isinstance(action, ScrollAction):
-        return {"type": action_type, "direction": action.direction, "amount": action.amount}
+        result = {"type": action_type, "direction": action.direction, "amount": action.amount}
+        if action.x is not None:
+            result["x"] = action.x
+        if action.y is not None:
+            result["y"] = action.y
+        if action.clicks is not None:
+            result["clicks"] = action.clicks
+        return result
     elif isinstance(action, KeyAction):
         return {"type": action_type, "key": action.key}
     elif isinstance(action, TypeAction):
@@ -304,9 +324,15 @@ def dict_to_action(action_dict: Dict[str, Any]) -> Action:
             duration=float(action_dict.get("duration", 1.0)),
         )
     elif action_type_normalized in ("scroll", "scrollaction"):
+        x = action_dict.get("x")
+        y = action_dict.get("y")
+        clicks = action_dict.get("clicks")
         return ScrollAction(
             direction=action_dict.get("direction", "up"),
             amount=int(action_dict.get("amount", 100)),
+            x=int(x) if x is not None else None,
+            y=int(y) if y is not None else None,
+            clicks=int(clicks) if clicks is not None else None,
         )
     elif action_type_normalized in ("key", "keyaction"):
         return KeyAction(key=action_dict.get("key", ""))

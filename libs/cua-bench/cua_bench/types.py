@@ -102,8 +102,11 @@ class MoveToAction:
 
 @dataclass
 class ScrollAction:
-    direction: Literal["up", "down"] = "up"
+    direction: Literal["up", "down", "left", "right"] = "up"
     amount: int = 100
+    x: Optional[int] = None
+    y: Optional[int] = None
+    clicks: Optional[int] = None
 
 
 # Keyboard Actions

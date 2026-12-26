@@ -115,7 +115,48 @@ async def test_actions_map_to_sandbox_interfaces(fake_sdk):
     await session.execute_action(HotkeyAction(keys=["ctrl", "c"]))
     sb.keyboard.keypress.assert_awaited_once_with(["ctrl", "c"])
     await session.execute_action(ScrollAction(direction="up", amount=300))
-    sb.mouse.scroll.assert_awaited_once_with(960, 540, scroll_x=0, scroll_y=-3)
+    sb.mouse.scroll.assert_awaited_once_with(960, 540, scroll_x=0, scroll_y=3)
+
+
+@pytest.mark.asyncio
+async def test_scroll_clicks_position_and_axes(fake_sdk):
+    _, sb = fake_sdk
+    session = remote.RemoteDesktopSession(api_url="http://h:3211")
+    cases = [
+        (ScrollAction(direction="up", clicks=5, x=640, y=400), (640, 400), 0, 5),
+        (ScrollAction(direction="down", clicks=5, x=640, y=400), (640, 400), 0, -5),
+        (ScrollAction(direction="right", clicks=3, x=320, y=200), (320, 200), 3, 0),
+        (ScrollAction(direction="left", clicks=2, x=320, y=200), (320, 200), -2, 0),
+        (ScrollAction(direction="up", amount=250), (960, 540), 0, 2),
+        (ScrollAction(direction="down", amount=40), (960, 540), 0, -1),
+    ]
+    for action, (x, y), scroll_x, scroll_y in cases:
+        sb.mouse.scroll.reset_mock()
+        await session.execute_action(action)
+        sb.mouse.scroll.assert_awaited_once_with(x, y, scroll_x=scroll_x, scroll_y=scroll_y)
+
+
+@pytest.mark.asyncio
+async def test_scroll_clicks_win_and_zero_is_noop(fake_sdk):
+    _, sb = fake_sdk
+    session = remote.RemoteDesktopSession(api_url="http://h:3211")
+    await session.execute_action(ScrollAction(direction="down", amount=900, clicks=2, x=10, y=20))
+    sb.mouse.scroll.assert_awaited_once_with(10, 20, scroll_x=0, scroll_y=-2)
+    sb.mouse.scroll.reset_mock()
+    await session.execute_action(ScrollAction(direction="up", clicks=0))
+    sb.mouse.scroll.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_legacy_scroll_uses_clicks_and_position():
+    session = remote.RemoteDesktopSession(api_url="http://h:5000")
+    iface = SimpleNamespace(move_cursor=AsyncMock(), scroll_up=AsyncMock(), scroll_down=AsyncMock())
+    session._computer = SimpleNamespace(interface=iface)
+    session._initialized = True
+    await session.execute_action(ScrollAction(direction="up", clicks=4, x=100, y=200))
+    iface.move_cursor.assert_awaited_once_with(100, 200)
+    iface.scroll_up.assert_awaited_once_with(4)
+    iface.scroll_down.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -174,7 +215,7 @@ async def test_scroll_convenience_method(fake_sdk):
     _, sb = fake_sdk
     session = remote.RemoteDesktopSession(api_url="http://h:3211")
     await session.scroll("down", 200)
-    sb.mouse.scroll.assert_awaited_once_with(960, 540, scroll_x=0, scroll_y=2)
+    sb.mouse.scroll.assert_awaited_once_with(960, 540, scroll_x=0, scroll_y=-2)
 
 
 @pytest.mark.asyncio

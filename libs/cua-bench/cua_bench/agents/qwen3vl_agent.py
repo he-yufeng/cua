@@ -37,6 +37,24 @@ if TYPE_CHECKING:
     from ..computers import DesktopSession
 
 
+_QWEN35_LOOP_REGISTERED = False
+
+
+def _use_qwen35_loop() -> None:
+    """cua-agent 0.9.1's generic VLM loop drops Qwen ``pixels`` before the
+    custom computer; the qwen35 loop converts it to scroll_x/scroll_y."""
+    global _QWEN35_LOOP_REGISTERED
+    if _QWEN35_LOOP_REGISTERED:
+        return
+    try:
+        from cua_agent import register_agent as register_cua_agent
+        from cua_agent.loops.qwen35 import Qwen35Config
+    except ImportError:
+        return
+    register_cua_agent(models=r"(?i).*qwen3[-_]?vl.*", priority=2)(Qwen35Config)
+    _QWEN35_LOOP_REGISTERED = True
+
+
 @register_agent("qwen3vl")
 class Qwen3VLAgent(BaseAgent):
     """Agent implementation using a Qwen3-VL model via the CUA Computer Agent SDK."""
@@ -100,8 +118,17 @@ class Qwen3VLAgent(BaseAgent):
             await session.execute_action(MoveToAction(x=x, y=y))
 
         async def scroll(x: int, y: int, scroll_x: int, scroll_y: int):
-            direction = "up" if scroll_y < 0 else "down"
-            await session.execute_action(ScrollAction(direction=direction, amount=abs(scroll_y)))
+            if scroll_y:
+                direction = "up" if scroll_y > 0 else "down"
+                clicks = abs(int(scroll_y))
+            elif scroll_x:
+                direction = "right" if scroll_x > 0 else "left"
+                clicks = abs(int(scroll_x))
+            else:
+                return
+            await session.execute_action(
+                ScrollAction(direction=direction, clicks=clicks, x=int(x), y=int(y))
+            )
 
         async def drag(path: List[Dict[str, int]]):
             if len(path) < 2:
@@ -149,6 +176,8 @@ class Qwen3VLAgent(BaseAgent):
                 "qwen3vl-agent requires the `cua-agent` package to be installed. "
                 "Install it with: pip install cua-agent"
             ) from e
+
+        _use_qwen35_loop()
 
         instruction = self._render_instruction(task_description)
 

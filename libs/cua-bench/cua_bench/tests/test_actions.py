@@ -1,5 +1,11 @@
 import pytest
-from cua_bench.actions import parse_action_string, repr_to_action, snake_case_to_action
+from cua_bench.actions import (
+    action_to_dict,
+    dict_to_action,
+    parse_action_string,
+    repr_to_action,
+    snake_case_to_action,
+)
 from cua_bench.types import (
     ClickAction,
     DoneAction,
@@ -126,6 +132,8 @@ class TestReprRoundTrip:
             DragAction(from_x=10, from_y=20, to_x=30, to_y=40, duration=2.5),
             MoveToAction(x=200, y=300, duration=1.5),
             ScrollAction(direction="down", amount=150),
+            ScrollAction(direction="up", amount=100, x=640, y=400, clicks=5),
+            ScrollAction(direction="left", amount=100, x=None, y=None, clicks=3),
             TypeAction(text="Test string"),
             KeyAction(key="Enter"),
             HotkeyAction(keys=["ctrl", "c"]),
@@ -143,6 +151,11 @@ class TestReprRoundTrip:
             # Verify it's the same type and has same attributes
             assert type(parsed_action) is type(original_action)
             assert repr(parsed_action) == repr(original_action)
+
+
+def test_scroll_action_dict_round_trip_keeps_position_and_clicks():
+    action = ScrollAction(direction="up", clicks=5, x=640, y=400)
+    assert dict_to_action(action_to_dict(action)) == action
 
 
 if __name__ == "__main__":

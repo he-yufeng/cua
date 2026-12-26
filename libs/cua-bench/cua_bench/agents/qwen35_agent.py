@@ -100,8 +100,17 @@ class Qwen35Agent(BaseAgent):
             await session.execute_action(MoveToAction(x=x, y=y))
 
         async def scroll(x: int, y: int, scroll_x: int, scroll_y: int):
-            direction = "up" if scroll_y < 0 else "down"
-            await session.execute_action(ScrollAction(direction=direction, amount=abs(scroll_y)))
+            if scroll_y:
+                direction = "up" if scroll_y > 0 else "down"
+                clicks = abs(int(scroll_y))
+            elif scroll_x:
+                direction = "right" if scroll_x > 0 else "left"
+                clicks = abs(int(scroll_x))
+            else:
+                return
+            await session.execute_action(
+                ScrollAction(direction=direction, clicks=clicks, x=int(x), y=int(y))
+            )
 
         async def drag(path: List[Dict[str, int]]):
             if len(path) < 2:

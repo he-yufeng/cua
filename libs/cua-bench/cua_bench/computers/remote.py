@@ -49,6 +49,26 @@ from .base import DesktopSetupConfig
 
 logger = logging.getLogger(__name__)
 
+
+def _scroll_clicks(action: ScrollAction) -> int:
+    if action.clicks is not None:
+        return max(0, abs(action.clicks))
+    return max(1, abs(action.amount) // 100)
+
+
+def _scroll_vector(action: ScrollAction, clicks: int) -> tuple[int, int]:
+    """Wheel notches for cua-sandbox: positive scroll_y scrolls up, scroll_x right."""
+    if action.direction == "up":
+        return 0, clicks
+    if action.direction == "down":
+        return 0, -clicks
+    if action.direction == "right":
+        return clicks, 0
+    if action.direction == "left":
+        return -clicks, 0
+    raise ValueError(f"Unknown scroll direction: {action.direction}")
+
+
 # HTML template with Tailwind CSS for auto-wrapping incomplete HTML
 _HTML_TEMPLATE = (
     "<!doctype html>\n"
@@ -950,10 +970,15 @@ class RemoteDesktopSession:
             await sb.mouse.move(action.x, action.y)
 
         elif isinstance(action, ScrollAction):
-            clicks = max(1, abs(action.amount) // 100)
-            if action.direction == "up":
-                clicks = -clicks
-            await sb.mouse.scroll(self._width // 2, self._height // 2, scroll_x=0, scroll_y=clicks)
+            clicks = _scroll_clicks(action)
+            scroll_x, scroll_y = _scroll_vector(action, clicks)
+            if clicks:
+                await sb.mouse.scroll(
+                    action.x if action.x is not None else self._width // 2,
+                    action.y if action.y is not None else self._height // 2,
+                    scroll_x=scroll_x,
+                    scroll_y=scroll_y,
+                )
 
         elif isinstance(action, TypeAction):
             await sb.keyboard.type(action.text)
@@ -993,8 +1018,18 @@ class RemoteDesktopSession:
         elif isinstance(action, MoveToAction):
             await iface.move_cursor(action.x, action.y)
         elif isinstance(action, ScrollAction):
-            clicks = max(1, abs(action.amount) // 100)
-            await iface.move_cursor(self._width // 2, self._height // 2)
+            clicks = _scroll_clicks(action)
+            _scroll_vector(action, clicks)
+            if clicks == 0:
+                return
+            if action.direction in ("left", "right"):
+                raise NotImplementedError(
+                    f"Legacy interface does not support horizontal scroll: {action.direction}"
+                )
+            await iface.move_cursor(
+                action.x if action.x is not None else self._width // 2,
+                action.y if action.y is not None else self._height // 2,
+            )
             if action.direction == "up":
                 await iface.scroll_up(clicks)
             else:
