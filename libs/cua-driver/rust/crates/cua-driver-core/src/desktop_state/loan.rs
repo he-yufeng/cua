@@ -5,7 +5,7 @@
 //! deadline worker owns restoration, including on cancellation and unwind.
 //! No focus token comes from arguments, session labels or a preview frame.
 
-use super::machine::{isolated, unpoisoned, DesktopSnapshot, State};
+use super::machine::{initialized, isolated, unpoisoned, DesktopSnapshot, State};
 use super::{desktop, DesktopMode, DesktopState, Dispatch, Event, Window};
 use crate::tool::DesktopLease;
 use anyhow::{bail, ensure, Result};
@@ -126,7 +126,7 @@ pub enum Release {
 
 /// A second, one-shot readback for an owned dialog after handback. Only
 /// an adapter that can check modality, parentage and user activity opts in.
-pub(super) type OnDialog = Box<dyn FnOnce(Window) -> Result<()> + Send>;
+pub type OnDialog = Box<dyn FnOnce(Window) -> Result<()> + Send>;
 type Restore = Box<dyn FnOnce(Release) -> Result<Option<OnDialog>> + Send>;
 
 pub(super) struct Loan {
@@ -587,7 +587,7 @@ impl Drop for Cancel {
     }
 }
 
-/// Bind direct actions, run_steps, QuickJS and a live plan to the same
+/// Bind direct actions, run_steps and a live plan to the same
 /// request. Nested tools and SDK operations never open a second owner.
 pub async fn request<F: Future>(future: F) -> Result<F::Output> {
     let mut context = Dispatch::current();
@@ -627,7 +627,7 @@ impl Worker {
 
     /// Return a follow-up check only after a positive native handback.
     /// No active loan or new input can be created by that check.
-    pub(super) fn begin_with_modal_guard(
+    pub fn begin_with_modal_guard(
         target: Window,
         prior: Window,
         mode: Mode,
@@ -816,11 +816,19 @@ impl Drop for Worker {
     }
 }
 
-/// A successor that just acquired the lane wins over a passive handback,
+/// A successor that just acquired the lane cancels any queued background
+/// observation (even before isolation begins) and wins over a passive handback,
 /// whether it will borrow focus again or leave the target in front.
 pub(crate) fn acquired() {
-    if let Some(desktop) = isolated() {
-        desktop.supersede();
+    acquired_on(initialized());
+}
+
+pub(super) fn acquired_on(desktop: Option<&DesktopState>) {
+    if let Some(desktop) = desktop {
+        desktop.cancel_pending_observe();
+        if desktop.is_isolated() {
+            desktop.supersede();
+        }
     }
 }
 

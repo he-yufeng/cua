@@ -94,10 +94,18 @@ pub enum Command {
         socket: Option<String>,
         expected_pid: Option<u32>,
     },
+    Grant {
+        subcommand: GrantSubcommand,
+        socket: Option<String>,
+        json: bool,
+    },
     Revoke {
         socket: Option<String>,
         session: Option<String>,
         all: bool,
+        grant: Option<String>,
+        browsers: Vec<String>,
+        json: bool,
     },
     Status {
         socket: Option<String>,
@@ -141,11 +149,6 @@ pub enum Command {
         json: bool,
         /// macOS: make LaunchServices forget every other copy of the app.
         fix: bool,
-    },
-    Diagnose,
-    /// `cua-driver test [--json]` - check a new install end to end.
-    Test {
-        json: bool,
     },
     /// `cua-driver permissions status|grant [--json]` — report TCC status
     /// (with source attribution + a live capture probe) or raise the
@@ -231,6 +234,18 @@ pub enum Command {
     },
 }
 
+pub enum GrantSubcommand {
+    Status,
+    ExistingProfile {
+        browsers: Vec<String>,
+        ttl: Option<String>,
+    },
+    Revoke {
+        grant: String,
+        browsers: Vec<String>,
+    },
+}
+
 pub enum TelemetryCommand {
     InstallEvent,
     Enable,
@@ -253,6 +268,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--socket",
     "--permission-mode",
     "--grant",
+    "--browser",
+    "--ttl",
     "--capability-manifest",
     "--pid-file",
     "--expected-pid",
@@ -377,6 +394,7 @@ fn finite_command_name(verb: &str) -> Option<&'static str> {
         "connect" => "connect",
         "manifest" => "manifest",
         "stop" => "stop",
+        "grant" => "grant",
         "revoke" => "revoke",
         "status" => "status",
         "sessions" => "sessions",
@@ -729,10 +747,17 @@ pub fn parse_command() -> Command {
         println!("  --approve-capability-manifest   Required with --capability-manifest; the trusted launcher asserts");
         println!("                                  that the human reviewed this exact manifest at startup.");
         println!();
-        println!("authorization revocation:");
-        println!("  cua-driver revoke --session <id>  Stop and revoke one session's grants.");
-        println!("  cua-driver revoke --all           Stop and revoke every live session.");
-        println!("                                      Revocation is deny-only and never needs a token.");
+        println!("authorization grants & revocation (live, no restart required):");
+        println!("  cua-driver grant existing-profile [--browser <product|all>]... [--ttl <dur>]");
+        println!("                                      Interactively grant existing-profile attachment in");
+        println!("                                      standard mode (requires human confirmation on a TTY).");
+        println!("  cua-driver grant status [--json]    Show active startup and live grants.");
+        println!("  cua-driver grant revoke existing-profile [--browser <product>]...");
+        println!("                                      Revoke an active existing-profile grant immediately.");
+        println!("  cua-driver revoke --session <id>    Stop and revoke one session's grants.");
+        println!("  cua-driver revoke --grant <name>    Revoke one active grant (optionally --browser <name>).");
+        println!("  cua-driver revoke --all             Stop and revoke every live session and active grant.");
+        println!("                                      Revocation is deny-only and never needs confirmation.");
         println!();
         println!("mcp options:");
         println!("  Use apps and computer for desktop apps. When allowed, browser attaches");
@@ -808,11 +833,7 @@ pub fn parse_command() -> Command {
         println!("                                  hardcoded launch argv like _CUA_DRIVER_ARGS = [\"mcp\"].");
         println!("    --pretty / -p                 Pretty-print the JSON.");
         println!();
-        println!("test options:");
-        println!("  cua-driver test [--json]  Check permissions, screen read, pointer and typing.");
-        println!("                          Exit 0 when Cua Driver works, 1 when something needs fixing.");
-        println!();
-        println!("doctor options:");
+        println!("doctor options (`test` and `diagnose` are aliases):");
         println!("  --json                  Emit the probe report as JSON for scripting.");
         exit(0);
     }
@@ -934,16 +955,100 @@ pub fn parse_command() -> Command {
             socket,
             expected_pid: expected_stop_pid,
         },
+        Some("grant") => {
+            let json = args.iter().any(|a| a == "--json");
+            let browsers = flag_values(&args, "--browser");
+            let ttl_values = flag_values(&args, "--ttl");
+            if ttl_values.len() > 1 {
+                eprintln!("grant accepts at most one --ttl <duration>");
+                exit(64);
+            }
+            let ttl = ttl_values.into_iter().next();
+            let subcommand = match pos.next().unwrap_or("status") {
+                "status" => {
+                    if let Some(extra) = pos.next() {
+                        eprintln!("Unexpected argument '{extra}' for `grant status`");
+                        exit(64);
+                    }
+                    if !browsers.is_empty() || ttl.is_some() {
+                        eprintln!("`grant status` does not accept --browser or --ttl");
+                        exit(64);
+                    }
+                    GrantSubcommand::Status
+                }
+                "existing-profile" => {
+                    if let Some(extra) = pos.next() {
+                        eprintln!("Unexpected argument '{extra}' for `grant existing-profile`");
+                        exit(64);
+                    }
+                    GrantSubcommand::ExistingProfile { browsers, ttl }
+                }
+                "revoke" => {
+                    let Some(grant_name) = pos.next() else {
+                        eprintln!(
+                            "grant revoke requires a grant name (for example: existing-profile)"
+                        );
+                        exit(64);
+                    };
+                    if let Some(extra) = pos.next() {
+                        eprintln!("Unexpected argument '{extra}' for `grant revoke`");
+                        exit(64);
+                    }
+                    if ttl.is_some() {
+                        eprintln!("`grant revoke` does not accept --ttl");
+                        exit(64);
+                    }
+                    GrantSubcommand::Revoke {
+                        grant: grant_name.to_owned(),
+                        browsers,
+                    }
+                }
+                other => {
+                    eprintln!(
+                        "Unknown grant subcommand '{other}'. Valid: existing-profile, status, revoke"
+                    );
+                    exit(64);
+                }
+            };
+            Command::Grant {
+                subcommand,
+                socket,
+                json,
+            }
+        }
         Some("revoke") => {
+            if let Some(extra) = pos.next() {
+                eprintln!("Unexpected argument '{extra}' for `revoke`");
+                exit(64);
+            }
             let all = args.iter().any(|a| a == "--all");
-            if all == approval_session.is_some() {
-                eprintln!("revoke requires exactly one of --session <id> or --all");
+            let json = args.iter().any(|a| a == "--json");
+            let browsers = flag_values(&args, "--browser");
+            if grants.len() > 1 {
+                eprintln!("revoke accepts at most one --grant <name>");
+                exit(64);
+            }
+            let grant = grants.into_iter().next();
+            let selected = usize::from(all)
+                + usize::from(approval_session.is_some())
+                + usize::from(grant.is_some());
+            if selected != 1 {
+                eprintln!(
+                    "revoke requires exactly one of --session <id>, --grant <name>, or --all"
+                );
+                exit(64);
+            }
+            if !browsers.is_empty() && grant.is_none() {
+                eprintln!("revoke --browser can only be used together with --grant <name>");
                 exit(64);
             }
             Command::Revoke {
                 socket,
                 session: approval_session,
                 all,
+                grant,
+                browsers,
+                json,
             }
         }
         Some("status") => Command::Status {
@@ -1009,17 +1114,14 @@ pub fn parse_command() -> Command {
                 json: args.iter().any(|arg| arg == "--json"),
             }
         }
-        Some("doctor") => {
+        // `diagnose` and `test` are older names of the same report.
+        Some("doctor" | "diagnose" | "test") => {
             // `--json` switches to machine-readable output for scripting.
             // Bare flag — no value, position-independent.
             let json = args.iter().any(|a| a == "--json");
             let fix = args.iter().any(|a| a == "--fix");
             Command::Doctor { json, fix }
         }
-        Some("diagnose") => Command::Diagnose,
-        Some("test") => Command::Test {
-            json: args.iter().any(|a| a == "--json"),
-        },
         Some("permissions") => {
             let subcommand = pos.next().unwrap_or("status").to_string();
             if subcommand == "vnc" {
@@ -1863,7 +1965,7 @@ fn restart_managed_daemon_if_present(_executable: &std::path::Path) -> bool {
 }
 
 /// Labels from the operate guide and `install-local.sh --autostart`.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn launch_agent_label() -> &'static str {
     if crate::bundle::is_local_installation() {
         "com.trycua.cua-driver-local"
@@ -2282,11 +2384,23 @@ pub fn build_manifest() -> serde_json::Value {
             { "name": "stop",
               "description": "Stop a running daemon by sending it a shutdown request.",
               "args": [ { "name": "--socket", "type": "string", "description": "Override the daemon socket path." } ] },
+            { "name": "grant",
+              "description": "Manage live, in-memory runtime grants on a running daemon without restarting.",
+              "args": [
+                  { "name": "subcommand", "type": "positional-string", "description": "existing-profile | status | revoke. Default: status." },
+                  { "name": "--browser", "type": "repeatable-string", "description": "Scope or revoke specific Chromium browsers (chrome, chromium, edge, brave, arc, helium, vivaldi, opera, dia, or all when granting)." },
+                  { "name": "--ttl", "type": "string", "description": "Optional expiry duration (1s to 24h, for example 30m or 2h) for existing-profile." },
+                  { "name": "--json", "type": "flag", "description": "Emit machine-readable JSON output." },
+                  { "name": "--socket", "type": "string", "description": "Override the daemon socket path." }
+              ] },
             { "name": "revoke",
-              "description": "Revoke one session or every live authorization scope without minting new authority.",
+              "description": "Revoke one session, one active grant, or every live authorization scope without minting new authority.",
               "args": [
                   { "name": "--session", "type": "string", "description": "Exact session id to stop and revoke." },
-                  { "name": "--all", "type": "flag", "description": "Stop and revoke every live session." },
+                  { "name": "--grant", "type": "string", "description": "Active grant name to revoke (for example existing-profile)." },
+                  { "name": "--browser", "type": "repeatable-string", "description": "With --grant, revoke only specific Chromium browser(s)." },
+                  { "name": "--all", "type": "flag", "description": "Stop and revoke every live session and active grant." },
+                  { "name": "--json", "type": "flag", "description": "Emit machine-readable JSON output." },
                   { "name": "--socket", "type": "string", "description": "Override the daemon socket path." }
               ] },
             { "name": "status",
@@ -2369,13 +2483,15 @@ pub fn build_manifest() -> serde_json::Value {
                   { "name": "--fix", "type": "flag", "description": "macOS: make LaunchServices forget every other copy of CuaDriver.app (no files are deleted)." }
               ] },
             { "name": "test",
-              "description": "Check a new install end to end: permissions, screen read, pointer, and typing in TextEdit (macOS). Exit 0 when it all works.",
+              "description": "Alias of `doctor`.",
               "args": [
-                  { "name": "--json", "type": "flag", "description": "Machine-readable result." }
+                  { "name": "--json", "type": "flag", "description": "Machine-readable doctor report." }
               ] },
             { "name": "diagnose",
-              "description": "Emit a developer-focused diagnostic dump suitable for bug reports.",
-              "args": [] },
+              "description": "Alias of `doctor`.",
+              "args": [
+                  { "name": "--json", "type": "flag", "description": "Machine-readable doctor report." }
+              ] },
             { "name": "permissions",
               "description": "Inspect / raise TCC permission grants (macOS).",
               "args": [
@@ -2568,7 +2684,8 @@ pub fn run_mcp_config(client: Option<&str>, no_skills: bool) {
             let command = serde_json::to_string(&binary).expect("a string serializes");
             println!(
                 r#"// add to "mcp.servers" in opencode.json (OpenCode V2):
-// On Wayland, add "environment": {{"CUA_DRIVER_RS_ENABLE_WAYLAND": "1"}} to opt into native Wayland.
+// Native Wayland is on by default on Hyprland, GNOME, KDE, Sway and niri. To change that, add
+// "environment": {{"CUA_DRIVER_RS_ENABLE_WAYLAND": "0"}} to turn it off, or "1" on another compositor.
 {{
   "$schema": "https://opencode.ai/config.json",
   "mcp": {{
@@ -3524,7 +3641,7 @@ fn run_recording_render(args: &[String]) {
         }
     };
 
-    let opts = cua_driver_core::recording_render::RenderOptions {
+    let opts = cua_driver_core::recording::render::RenderOptions {
         no_zoom,
         default_scale: scale,
         fast_forward,
@@ -3536,7 +3653,7 @@ fn run_recording_render(args: &[String]) {
         if no_zoom { " (no-zoom baseline)" } else { "" },
         if fast_forward { " (fast-forward)" } else { "" }
     );
-    match cua_driver_core::recording_render::render(&input_dir, &output_path, &opts) {
+    match cua_driver_core::recording::render::render(&input_dir, &output_path, &opts) {
         Ok(res) => {
             println!("✅ Wrote {}", res.output_path.display());
             println!("   input_duration_ms: {:.0}", res.input_duration_ms);
@@ -4676,6 +4793,7 @@ const HELP_SUBCOMMANDS: &[&str] = &[
     "connect",
     "mcp-config",
     "test",
+    "grant",
 ];
 
 fn cli_docs_json() -> serde_json::Value {
@@ -4830,6 +4948,7 @@ const CLI_DEFAULT_SUBCOMMANDS: &[(&str, &str)] = &[
     ("extension", "list"),
     ("channel", "status"),
     ("kwin-capture", "status"),
+    ("grant", "status"),
 ];
 
 /// The CLI surface without examples; `attach_cli_examples` adds those.
@@ -4847,7 +4966,7 @@ fn cli_docs_literal() -> serde_json::Value {
             {"code": 0, "meaning": "Success."},
             {"code": 1, "meaning": "Failure: the daemon is not running or is incompatible, a tool call returned an error, or the operation failed. `call` and direct tool invocations exit with the daemon's result code (1 on a tool error); `update --apply` passes through the installer's status."},
             {"code": 2, "meaning": "Invalid input: tool arguments that are not valid JSON, an unknown `mcp-config` client, or an `update --apply` refused on a local development install."},
-            {"code": 64, "meaning": "Usage error: an unknown or missing subcommand or argument, or conflicting flags (for example `revoke` without exactly one of `--session` or `--all`, or an authorization flag passed to `mcp`)."}
+            {"code": 64, "meaning": "Usage error: an unknown or missing subcommand or argument, or conflicting flags (for example `revoke` without exactly one of `--session`, `--grant`, or `--all`, or an authorization flag passed to `mcp`)."}
         ],
         "commands": [
             {
@@ -4949,16 +5068,77 @@ fn cli_docs_literal() -> serde_json::Value {
                 "subcommands": no_subcommands
             },
             {
-                "name": "revoke",
-                "abstract": "Revoke one or all live authorization/session scopes.",
-                "discussion": "Revocation is deny-only and never accepts an approval token.",
+                "name": "grant",
+                "abstract": "Manage live, in-memory runtime grants on a running daemon without restarting.",
+                "discussion": "Grants are kept only in daemon memory (never written to disk) and apply only in standard permission mode. Granting requires an interactive terminal and daemon-enforced human confirmation (macOS LocalAuthentication or a single-use terminal code). Revocation is deny-only and works without a terminal.",
                 "arguments": no_args,
                 "options": [
-                    {"name":"session","short_name":null,"help":"Exact session id to stop and revoke.","type":"String","default_value":null,"is_optional":true},
                     {"name":"socket","short_name":null,"help":"Override the daemon socket or named-pipe path.","type":"String","default_value":null,"is_optional":true}
                 ],
                 "flags": [
-                    {"name":"all","short_name":null,"help":"Stop and revoke every live session.","default_value":false}
+                    {"name":"json","short_name":null,"help":"Emit machine-readable JSON output.","default_value":false}
+                ],
+                "subcommands": [
+                    {
+                        "name": "existing-profile",
+                        "abstract": "Grant attachment to existing logged-in Chromium browser profiles without restarting the daemon.",
+                        "discussion": "Requires an interactive terminal (stdin and stderr must be a TTY) and daemon-enforced confirmation. Optional capability manifests still narrow what an agent can access.",
+                        "arguments": [],
+                        "options": [
+                            {"name":"browser","short_name":null,"help":"Chromium browser to grant (chrome, chromium, edge, brave, arc, helium, vivaldi, opera, dia, or all). Repeat for several.","type":"String","default_value":null,"is_optional":true,"is_repeatable":true},
+                            {"name":"ttl","short_name":null,"help":"Optional expiry duration between 1s and 24h (for example 30m or 2h). Omit to keep until daemon exit or revoke.","type":"String","default_value":null,"is_optional":true},
+                            {"name":"socket","short_name":null,"help":"Override the daemon socket or named-pipe path.","type":"String","default_value":null,"is_optional":true}
+                        ],
+                        "flags": [
+                            {"name":"json","short_name":null,"help":"Emit machine-readable JSON output.","default_value":false}
+                        ],
+                        "subcommands": []
+                    },
+                    {
+                        "name": "status",
+                        "abstract": "Show active startup and live grants on the running daemon. The default subcommand.",
+                        "discussion": "",
+                        "arguments": [],
+                        "options": [
+                            {"name":"socket","short_name":null,"help":"Override the daemon socket or named-pipe path.","type":"String","default_value":null,"is_optional":true}
+                        ],
+                        "flags": [
+                            {"name":"json","short_name":null,"help":"Emit machine-readable JSON output.","default_value":false}
+                        ],
+                        "subcommands": []
+                    },
+                    {
+                        "name": "revoke",
+                        "abstract": "Immediately revoke an active grant (and close grant-backed browser connections).",
+                        "discussion": "Deny-only, unprompted, and works without a terminal. To revoke one browser when an 'all' grant is active, revoke the whole grant first and re-grant specific browsers.",
+                        "arguments": [
+                            {"name":"grant","help":"Grant name to revoke (for example existing-profile).","type":"String","is_optional":false}
+                        ],
+                        "options": [
+                            {"name":"browser","short_name":null,"help":"Revoke only this Chromium browser from a scoped grant. Repeat for several.","type":"String","default_value":null,"is_optional":true,"is_repeatable":true},
+                            {"name":"socket","short_name":null,"help":"Override the daemon socket or named-pipe path.","type":"String","default_value":null,"is_optional":true}
+                        ],
+                        "flags": [
+                            {"name":"json","short_name":null,"help":"Emit machine-readable JSON output.","default_value":false}
+                        ],
+                        "subcommands": []
+                    }
+                ]
+            },
+            {
+                "name": "revoke",
+                "abstract": "Revoke one session, one active grant, or every live authorization scope.",
+                "discussion": "Revocation is deny-only, works without a terminal, and never accepts an approval token. Pass exactly one of --session, --grant, or --all.",
+                "arguments": no_args,
+                "options": [
+                    {"name":"session","short_name":null,"help":"Exact session id to stop and revoke.","type":"String","default_value":null,"is_optional":true},
+                    {"name":"grant","short_name":null,"help":"Active grant name to revoke (for example existing-profile).","type":"String","default_value":null,"is_optional":true},
+                    {"name":"browser","short_name":null,"help":"With --grant, revoke only this Chromium browser from a scoped grant. Repeat for several.","type":"String","default_value":null,"is_optional":true,"is_repeatable":true},
+                    {"name":"socket","short_name":null,"help":"Override the daemon socket or named-pipe path.","type":"String","default_value":null,"is_optional":true}
+                ],
+                "flags": [
+                    {"name":"all","short_name":null,"help":"Stop and revoke every live session and active grant.","default_value":false},
+                    {"name":"json","short_name":null,"help":"Emit machine-readable JSON output.","default_value":false}
                 ],
                 "subcommands": no_subcommands
             },
@@ -5082,7 +5262,7 @@ fn cli_docs_literal() -> serde_json::Value {
                 "subcommands": [
                     {"name":"show","abstract":"Print the full config.","discussion":"","arguments":[],"options":[],"flags":[],"subcommands":[]},
                     {"name":"get","abstract":"Print one config key.","discussion":"","arguments":[{"name":"key","help":"Config key to read.","type":"String","is_optional":false}],"options":[],"flags":[],"subcommands":[]},
-                    {"name":"set","abstract":"Set one config key.","discussion":"New packed MCP sessions use image.format (png or jpeg) and image.quality (1 to 95) for screenshots. Use default to restore png or JPEG quality 85. Session flags override saved settings and explicit tool arguments take precedence. Cursor motion defaults are saved keys that apply to sessions started afterwards: cursor.motion.style (signature_arc, spring_settle, magnetic, comet_swoop, adaptive, classic), cursor.motion.timing (native, fitts, fixed) and cursor.motion.effects.<trail|glow|magnet|ripple|squish> (on, off, default). Use default for a key to clear it, or cursor.motion default to clear all. A start_session cursor_motion or a set_agent_cursor call overrides the saved default. cursor.badges (minimal, verbose, off) sets the agent cursor badge for every cursor at once; minimal is the default. cursor.float (float at rest and while moving) and cursor.halo (soft glow) are on, off or default and on by default; cursor.rotate is heading (default), lean, off or default. All apply to every cursor at once. get_window_state.max_elements and get_window_state.max_depth save the node budget and depth cap for get_window_state reads that omit them and pass no query or full_output; each is bounded by the platform walk cap (max_elements 2000 on macOS, 5000 on Windows and Linux; max_depth 25 on macOS and Windows, uncapped on Linux), and 0 or default clears it. get_window_state.timeout_ms saves the tree walk budget (100 to 120000 ms) for every read that omits timeout_ms, including run_steps observe and run_script getState. Use 0 or default to restore 1000 ms (2000 on the first Linux read, 4000 for Chromium/Electron). A value passed on the call always wins.","arguments":[{"name":"key","help":"Config key to write.","type":"String","is_optional":false},{"name":"value","help":"Value to store.","type":"String","is_optional":false}],"options":[],"flags":[],"subcommands":[]},
+                    {"name":"set","abstract":"Set one config key.","discussion":"New packed MCP sessions use image.format (png or jpeg) and image.quality (1 to 95) for screenshots. Use default to restore png or JPEG quality 85. Session flags override saved settings and explicit tool arguments take precedence. Cursor motion defaults are saved keys that apply to sessions started afterwards: cursor.motion.style (signature_arc, spring_settle, magnetic, comet_swoop, adaptive, classic), cursor.motion.timing (native, fitts, fixed) and cursor.motion.effects.<trail|glow|magnet|ripple|squish> (on, off, default). Use default for a key to clear it, or cursor.motion default to clear all. A start_session cursor_motion or a set_agent_cursor call overrides the saved default. cursor.badges (minimal, verbose, off) sets the agent cursor badge for every cursor at once; minimal is the default. cursor.float (float at rest and while moving) and cursor.halo (soft glow) are on, off or default and on by default; cursor.rotate is heading (default), lean, off or default. All apply to every cursor at once. get_window_state.max_elements and get_window_state.max_depth save the node budget and depth cap for get_window_state reads that omit them and pass no query or full_output; each is bounded by the platform walk cap (max_elements 2000 on macOS, 5000 on Windows and Linux; max_depth 25 on macOS and Windows, uncapped on Linux), and 0 or default clears it. get_window_state.timeout_ms saves the tree walk budget (100 to 120000 ms) for every read that omits timeout_ms, including run_steps observe. Use 0 or default to restore 1000 ms (2000 on the first Linux read, 4000 for Chromium/Electron). A value passed on the call always wins.","arguments":[{"name":"key","help":"Config key to write.","type":"String","is_optional":false},{"name":"value","help":"Value to store.","type":"String","is_optional":false}],"options":[],"flags":[],"subcommands":[]},
                     {"name":"reset","abstract":"Reset config to defaults.","discussion":"","arguments":[],"options":[],"flags":[],"subcommands":[]}
                 ]
             },
@@ -5148,20 +5328,20 @@ fn cli_docs_literal() -> serde_json::Value {
             },
             {
                 "name": "test",
-                "abstract": "Check that Cua Driver works on this computer.",
-                "discussion": "Checks the macOS permissions (Linux and Windows have none to check), a screen read, Cua Driver's own pointer, and (macOS) typing in a background TextEdit window that is closed without saving. Exit code is 0 when everything works and 1 when something needs fixing.",
+                "abstract": "Alias of `cua-driver doctor`.",
+                "discussion": "Runs the same probes with the same exit code. The installers call it as their last step.",
                 "arguments": no_args,
                 "options": no_options,
-                "flags": [{"name":"json","short_name":null,"help":"Emit the result as JSON.","default_value":false}],
+                "flags": [{"name":"json","short_name":null,"help":"Emit the probe report as JSON.","default_value":false}],
                 "subcommands": no_subcommands
             },
             {
                 "name": "diagnose",
-                "abstract": "Print a diagnostic report to paste into an issue.",
-                "discussion": "On macOS it reports the running build and its code signature, Accessibility and Screen Recording status, the install layout, TCC database rows, and config and state paths. On Windows it reports the running build, whether the daemon's named pipe answers, and the doctor probes.",
+                "abstract": "Alias of `cua-driver doctor`.",
+                "discussion": "Prints the same probe report. On macOS, `cua-driver permissions status` reports Accessibility and Screen Recording access.",
                 "arguments": no_args,
                 "options": no_options,
-                "flags": no_flags,
+                "flags": [{"name":"json","short_name":null,"help":"Emit the probe report as JSON.","default_value":false}],
                 "subcommands": no_subcommands
             },
             {
@@ -5309,9 +5489,20 @@ const CLI_EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         ("cua-driver serve --no-overlay", "Run without the agent cursor overlay"),
     ]),
     ("stop", &[("cua-driver stop", "Ask the running daemon to exit")]),
+    ("grant", &[("cua-driver grant", "Show active startup and live grants on the running daemon")]),
+    ("grant existing-profile", &[
+        ("cua-driver grant existing-profile --browser chrome --ttl 30m", "Interactively grant existing-profile attachment for Chrome for 30 minutes"),
+        ("cua-driver grant existing-profile", "Interactively grant existing-profile attachment for all Chromium browsers until exit or revoke"),
+    ]),
+    ("grant status", &[("cua-driver grant status --json", "Show active startup and live grants as JSON")]),
+    ("grant revoke", &[
+        ("cua-driver grant revoke existing-profile", "Immediately revoke the active existing-profile grant"),
+        ("cua-driver grant revoke existing-profile --browser chrome", "Revoke Chrome from a scoped existing-profile grant"),
+    ]),
     ("revoke", &[
         ("cua-driver revoke --session 3f9c2a", "Stop and revoke one session"),
-        ("cua-driver revoke --all", "Stop and revoke every live session"),
+        ("cua-driver revoke --grant existing-profile", "Immediately revoke the active existing-profile grant"),
+        ("cua-driver revoke --all", "Stop and revoke every live session and active grant"),
     ]),
     ("status", &[("cua-driver status", "Check whether the daemon is running")]),
     ("sessions", &[("cua-driver sessions --json", "List live sessions as JSON")]),
@@ -5379,10 +5570,10 @@ const CLI_EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         ("cua-driver doctor --fix", "macOS: make macOS forget extra copies of the app (deletes no files)"),
     ]),
     ("test", &[
-        ("cua-driver test", "Check that Cua Driver works on this computer"),
-        ("cua-driver test --json", "Emit the result as JSON"),
+        ("cua-driver test", "Run the diagnostic probes"),
+        ("cua-driver test --json", "Emit the probe report as JSON"),
     ]),
-    ("diagnose", &[("cua-driver diagnose", "Print a diagnostic report to paste into an issue")]),
+    ("diagnose", &[("cua-driver diagnose", "Print the probe report to paste into an issue")]),
     ("autostart", &[("cua-driver autostart status", "Check the autostart entry")]),
     ("autostart enable", &[("cua-driver autostart enable", "Start the daemon at every logon")]),
     ("autostart disable", &[("cua-driver autostart disable", "Remove the autostart entry")]),
@@ -5500,374 +5691,6 @@ pub fn run_dump_docs_with_type(tools_list: &serde_json::Value, pretty: bool, doc
         serde_json::to_string(&doc)
     };
     println!("{}", out.unwrap_or_else(|_| "{}".into()));
-}
-
-/// `cua-driver diagnose` — print a paste-able platform diagnostic report.
-///
-/// Windows reuses the native doctor probes and reports named-pipe availability.
-/// The macOS report mirrors Swift `DiagnoseCommand`. Covers:
-///   - running process identity (path, pid, version)
-///   - codesign info (cdhash, team-id, authority) via `codesign -dvvv`
-///   - AX + screen recording TCC status (check_permissions tool)
-///   - install layout (the app bundle and CLI links of the running build)
-///   - TCC DB rows for its bundle id (sqlite3, best-effort)
-///   - config + state paths with existence booleans
-pub fn run_diagnose_cmd() {
-    #[cfg(target_os = "windows")]
-    {
-        let socket = crate::serve::default_socket_path();
-        println!(
-            "{}",
-            windows_diagnose_report(
-                &diagnose_runtime_section(),
-                &crate::doctor::run(false),
-                &socket,
-                crate::serve::is_daemon_listening(&socket),
-            )
-        );
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let identity = DiagnoseIdentity::current();
-        let sections = [
-            diagnose_runtime_section(),
-            diagnose_signature_section(),
-            diagnose_tcc_section(),
-            diagnose_install_layout_section(&identity),
-            diagnose_tcc_db_section(&identity),
-            diagnose_config_paths_section(),
-        ];
-        println!("{}", sections.join("\n\n"));
-    }
-}
-
-#[cfg(any(target_os = "windows", test))]
-fn windows_diagnose_report(
-    runtime: &str,
-    report: &crate::doctor::Report,
-    socket: &str,
-    pipe_available: bool,
-) -> String {
-    // WaitNamedPipe only establishes whether an instance is available. It does
-    // not prove daemon health, and a busy pipe is not an absent daemon.
-    let availability = if pipe_available {
-        "available"
-    } else {
-        "not available (absent, busy, or inaccessible)"
-    };
-    format!(
-        "{runtime}\n\n\
-         ## daemon endpoint\n\
-         named pipe: {socket}\n\
-         pipe instance: {availability}\n\n\
-         ## Windows diagnostics\n\
-         {}",
-        report.to_text().trim_end()
-    )
-}
-
-fn diagnose_runtime_section() -> String {
-    let exe = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.to_str().map(str::to_owned))
-        .unwrap_or_else(|| "<unknown>".into());
-    let argv0 = std::env::args()
-        .next()
-        .unwrap_or_else(|| "<unknown>".into());
-    let pid = std::process::id();
-    let version = env!("CARGO_PKG_VERSION");
-    format!(
-        "## running process\n\
-         version:        {version}\n\
-         argv[0]:        {argv0}\n\
-         executablePath: {exe}\n\
-         pid:            {pid}"
-    )
-}
-
-#[cfg(not(target_os = "windows"))]
-fn diagnose_signature_section() -> String {
-    let exe = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.to_str().map(str::to_owned))
-        .unwrap_or_default();
-
-    let out = std::process::Command::new("codesign")
-        .args(["-dvvv", &exe])
-        .output();
-
-    let mut cdhash = "<unknown>".to_owned();
-    let mut team_id = "<none — ad-hoc signed?>".to_owned();
-    let mut authority = "<none — ad-hoc signed?>".to_owned();
-
-    if let Ok(out) = out {
-        // codesign prints to stderr
-        let text = String::from_utf8_lossy(&out.stderr);
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("CDHash=") {
-                cdhash = rest.trim().to_owned();
-            } else if let Some(rest) = line.strip_prefix("TeamIdentifier=") {
-                team_id = rest.trim().to_owned();
-            } else if let Some(rest) = line.strip_prefix("Authority=") {
-                // Only take the first (leaf certificate) authority line.
-                if authority == "<none — ad-hoc signed?>" {
-                    authority = rest.trim().to_owned();
-                }
-            }
-        }
-    }
-
-    format!(
-        "## running process signature\n\
-         cdhash:    {cdhash}\n\
-         teamID:    {team_id}\n\
-         authority: {authority}"
-    )
-}
-
-#[cfg(not(target_os = "windows"))]
-fn diagnose_tcc_section() -> String {
-    let socket = crate::serve::default_socket_path();
-    let status = crate::serve::is_daemon_listening(&socket)
-        .then(|| crate::serve::DaemonRequest {
-            method: "call".into(),
-            name: Some("check_permissions".into()),
-            args: Some(serde_json::json!({ "prompt": false })),
-            session_id: None,
-            observation_origin: Some(crate::serve::ToolObservationOrigin::Direct),
-            client_kind: Some(cua_driver_core::daemon::DaemonClientKind::Cli),
-        })
-        .and_then(|request| crate::serve::send_request(&socket, &request).ok())
-        .filter(|response| response.ok)
-        .and_then(|response| response.result)
-        .and_then(|result| result.get("structuredContent").cloned());
-    format_diagnose_tcc_section(status.as_ref())
-}
-
-#[cfg(not(target_os = "windows"))]
-fn format_diagnose_tcc_section(status: Option<&serde_json::Value>) -> String {
-    let display = |key: &str| {
-        status
-            .and_then(|value| value.get(key))
-            .and_then(serde_json::Value::as_bool)
-            .map(|value| value.to_string())
-            .unwrap_or_else(|| "unknown (daemon unavailable)".to_owned())
-    };
-    let ax = display("accessibility");
-    let ax_scope_line = status
-        .and_then(|value| value.get("accessibility_scope"))
-        .and_then(serde_json::Value::as_str)
-        .map(|scope| format!("accessibility scope: {scope}\n"))
-        .unwrap_or_default();
-    let sr = display("screen_recording");
-    let direct = status
-        .and_then(|value| value.get("direct_capture_status"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("unknown (daemon unavailable)");
-
-    format!(
-        "## tcc probes (daemon)\n\
-         accessibility     (AXIsProcessTrusted): {ax}\n\
-         {ax_scope_line}\
-         screen recording  (CGPreflightScreenCaptureAccess): {sr}\n\
-         direct capture    (prompt-capable probe): {direct}\n\n\
-         diagnose is read-only and never runs the direct ScreenCaptureKit probe;\n\
-         use `cua-driver permissions grant` to request and verify it explicitly."
-    )
-}
-
-/// The product `diagnose` reports on: the running build's own bundle, CLI
-/// links and TCC client, so a local build is not audited as the release one.
-#[cfg(not(target_os = "windows"))]
-struct DiagnoseIdentity {
-    app_name: &'static str,
-    cli_name: &'static str,
-    bundle_id: &'static str,
-}
-
-#[cfg(not(target_os = "windows"))]
-impl DiagnoseIdentity {
-    fn current() -> Self {
-        Self::new(crate::bundle::is_local_installation())
-    }
-
-    #[cfg(target_os = "macos")]
-    fn new(local: bool) -> Self {
-        use crate::bundle::*;
-        if local {
-            Self {
-                app_name: LOCAL_APP_NAME,
-                cli_name: LOCAL_CLI_NAME,
-                bundle_id: LOCAL_BUNDLE_ID,
-            }
-        } else {
-            Self {
-                app_name: RELEASE_APP_NAME,
-                cli_name: RELEASE_CLI_NAME,
-                bundle_id: RELEASE_BUNDLE_ID,
-            }
-        }
-    }
-
-    // The app bundle and TCC client exist on macOS only; elsewhere these
-    // sections keep printing the release names.
-    #[cfg(not(target_os = "macos"))]
-    fn new(_local: bool) -> Self {
-        Self {
-            app_name: "CuaDriver",
-            cli_name: crate::bundle::RELEASE_CLI_NAME,
-            bundle_id: "com.trycua.driver",
-        }
-    }
-
-    fn app_path(&self) -> String {
-        format!("/Applications/{}.app", self.app_name)
-    }
-
-    fn cli_paths(&self, home: &str) -> [(&'static str, String); 2] {
-        [
-            ("symlink", format!("{home}/.local/bin/{}", self.cli_name)),
-            (
-                "legacy symlink",
-                format!("/usr/local/bin/{}", self.cli_name),
-            ),
-        ]
-    }
-
-    fn tcc_rows_sql(&self) -> String {
-        format!(
-            "SELECT service, client, client_type, auth_value, auth_reason, \
-             hex(csreq) AS csreq_hex FROM access WHERE client='{}';",
-            self.bundle_id
-        )
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn diagnose_install_layout_section(identity: &DiagnoseIdentity) -> String {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    let mut lines = vec!["## install layout".to_owned()];
-
-    let app_path = identity.app_path();
-    let app_path = app_path.as_str();
-    let app_exists = std::path::Path::new(app_path).exists();
-    lines.push(format!("bundle:  {app_path}   exists={app_exists}"));
-    if app_exists {
-        // Codesign info for the bundle.
-        if let Ok(out) = std::process::Command::new("codesign")
-            .args(["-dvvv", app_path])
-            .output()
-        {
-            let text = String::from_utf8_lossy(&out.stderr);
-            let mut cdhash = "<unknown>";
-            let mut team_id = "<none>";
-            let mut authority = "<none>";
-            for line in text.lines() {
-                if let Some(r) = line.strip_prefix("CDHash=") {
-                    cdhash = r.trim();
-                } else if let Some(r) = line.strip_prefix("TeamIdentifier=") {
-                    team_id = r.trim();
-                } else if line.starts_with("Authority=") && authority == "<none>" {
-                    authority = line.trim_start_matches("Authority=").trim();
-                }
-            }
-            lines.push(format!("  cdhash:    {cdhash}"));
-            lines.push(format!("  teamID:    {team_id}"));
-            lines.push(format!("  authority: {authority}"));
-        }
-    }
-
-    for (label, path) in &identity.cli_paths(&home) {
-        let exists = std::path::Path::new(path).exists();
-        lines.push(format!("{label}: {path}   exists={exists}"));
-        if exists {
-            if let Ok(target) = std::fs::read_link(path) {
-                lines.push(format!("  resolves to: {}", target.display()));
-            }
-        }
-    }
-
-    let stale = format!("{home}/Applications/CuaDriver.app");
-    if std::path::Path::new(&stale).exists() {
-        lines.push(format!(
-            "stale:   {stale}   \u{2190} old install-local.sh path, consider removing"
-        ));
-    }
-
-    lines.join("\n")
-}
-
-#[cfg(not(target_os = "windows"))]
-fn diagnose_tcc_db_section(identity: &DiagnoseIdentity) -> String {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    let db = format!("{home}/Library/Application Support/com.apple.TCC/TCC.db");
-    let sql = identity.tcc_rows_sql();
-
-    let mut lines = vec![format!("## tcc database rows for {}", identity.bundle_id)];
-    lines.push(format!(
-        "(reading {db} — best-effort; system TCC DB requires FDA)"
-    ));
-    lines.push(String::new());
-
-    match std::process::Command::new("sqlite3")
-        .args(["-header", "-column", &db, &sql])
-        .output()
-    {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let trimmed = stdout.trim();
-            if !trimmed.is_empty() {
-                lines.push(trimmed.to_owned());
-            } else if out.status.code() != Some(0) && !stderr.trim().is_empty() {
-                lines.push(format!("(sqlite3 failed: {})", stderr.trim()));
-            } else {
-                lines.push("(no rows — either grants never made it to TCC, or they live".into());
-                lines.push(" in the system DB which requires Full Disk Access to read.)".into());
-            }
-        }
-        Err(e) => {
-            lines.push(format!("(could not launch sqlite3: {e})"));
-        }
-    }
-
-    lines.push(String::new());
-    lines.push("# auth_value legend: 0=denied  2=allowed".into());
-    lines.push("# services: kTCCServiceAccessibility, kTCCServiceScreenCapture".into());
-    lines.join("\n")
-}
-
-#[cfg(not(target_os = "windows"))]
-fn diagnose_config_paths_section() -> String {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    let paths: &[(&str, String)] = &[
-        (
-            "user data dir",
-            format!("{home}/.{}", crate::bundle::state_namespace()),
-        ),
-        (
-            "config cache",
-            format!("{home}/Library/Caches/{}", crate::bundle::state_namespace()),
-        ),
-        (
-            "telemetry id",
-            format!("{home}/.{}/.telemetry_id", crate::bundle::state_namespace()),
-        ),
-        (
-            "updater plist",
-            format!("{home}/Library/LaunchAgents/com.trycua.cua_driver_updater.plist"),
-        ),
-        (
-            "daemon plist",
-            format!("{home}/Library/LaunchAgents/{}.plist", launch_agent_label()),
-        ),
-    ];
-    let mut lines = vec!["## config + state paths".to_owned()];
-    for (label, path) in paths {
-        let exists = std::path::Path::new(path).exists();
-        lines.push(format!("{:<18} exists={exists}   {path}", label));
-    }
-    lines.join("\n")
 }
 
 /// Print a tool-level error (`isError` result) to stderr and exit 1, so a
@@ -6151,15 +5974,15 @@ mod tests {
 
         for base in [existing, fresh] {
             let merged = format!("{base}{snippet}");
-            let config: serde_yaml::Value =
-                serde_yaml::from_str(&merged).unwrap_or_else(|error| panic!("{error}\n{merged}"));
+            let config: serde_yaml_ng::Value = serde_yaml_ng::from_str(&merged)
+                .unwrap_or_else(|error| panic!("{error}\n{merged}"));
             let entry = &config["mcp_servers"]["cua-driver"];
             assert_eq!(entry["command"].as_str(), Some(binary), "{merged}");
             assert_eq!(entry["args"][0].as_str(), Some("mcp"), "{merged}");
             assert_eq!(config["model"].as_str(), Some("x"), "{merged}");
         }
-        let merged: serde_yaml::Value =
-            serde_yaml::from_str(&format!("{existing}{snippet}")).unwrap();
+        let merged: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(&format!("{existing}{snippet}")).unwrap();
         assert_eq!(
             merged["mcp_servers"]["telegram"]["command"].as_str(),
             Some("telegram-mcp")
@@ -6181,44 +6004,6 @@ mod tests {
             timeout_reason(present.to_str().unwrap()).telemetry_value(),
             "socket_not_answering"
         );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn diagnose_reports_the_running_build_identity() {
-        let release = DiagnoseIdentity::new(false);
-        assert_eq!(release.app_path(), "/Applications/CuaDriver.app");
-        assert_eq!(
-            release.cli_paths("/Users/me"),
-            [
-                ("symlink", "/Users/me/.local/bin/cua-driver".to_owned()),
-                ("legacy symlink", "/usr/local/bin/cua-driver".to_owned()),
-            ]
-        );
-        assert!(release
-            .tcc_rows_sql()
-            .ends_with("WHERE client='com.trycua.driver';"));
-        assert!(diagnose_config_paths_section()
-            .contains("/Library/LaunchAgents/com.trycua.cua-driver.plist"));
-
-        let local = DiagnoseIdentity::new(true);
-        assert_eq!(local.app_path(), "/Applications/CuaDriverLocal.app");
-        assert_eq!(
-            local.cli_paths("/Users/me"),
-            [
-                (
-                    "symlink",
-                    "/Users/me/.local/bin/cua-driver-local".to_owned()
-                ),
-                (
-                    "legacy symlink",
-                    "/usr/local/bin/cua-driver-local".to_owned()
-                ),
-            ]
-        );
-        assert!(local
-            .tcc_rows_sql()
-            .ends_with("WHERE client='com.trycua.driver.local';"));
     }
 
     #[test]
@@ -6303,59 +6088,6 @@ mod tests {
         assert_eq!(printed["snapshot_id"], "s1");
         assert_eq!(printed["screenshot_png_b64"], "QUJD");
         assert_eq!(printed["screenshot_mime_type"], "image/png");
-    }
-
-    #[test]
-    fn windows_diagnose_preserves_native_probes_and_pipe_uncertainty() {
-        use crate::doctor::{Probe, Report};
-
-        let mut report = Report::default();
-        report.push(Probe::ok("home dir", r"C:\Users\Test User\.cua-driver"));
-        report.push(
-            Probe::warn(
-                "UI Automation",
-                "UI Automation desktop enumeration exceeded 4000ms",
-            )
-            .with_detail("Window tools will fall back to Win32-only enumeration."),
-        );
-        report.push(Probe::err("Screen capture", "D3D11 device unavailable"));
-
-        for (available, expected) in [
-            (true, "pipe instance: available"),
-            (
-                false,
-                "pipe instance: not available (absent, busy, or inaccessible)",
-            ),
-        ] {
-            let text = super::windows_diagnose_report(
-                "## running process\nversion: test",
-                &report,
-                r"\\.\pipe\cua-driver-local",
-                available,
-            );
-            assert!(text.contains(r"named pipe: \\.\pipe\cua-driver-local"));
-            assert!(text.contains(expected));
-            assert!(text.contains(r"[ok  ] home dir: C:\Users\Test User\.cua-driver"));
-            assert!(text.contains(
-                "[warn] UI Automation: UI Automation desktop enumeration exceeded 4000ms"
-            ));
-            assert!(text.contains("Window tools will fall back to Win32-only enumeration."));
-            assert!(text.contains("[err ] Screen capture: D3D11 device unavailable"));
-            for macos_only in [
-                "/Applications/",
-                "/tmp/",
-                "TCC",
-                "codesign",
-                "LaunchAgents",
-                "daemon unavailable",
-                "permissions grant",
-            ] {
-                assert!(
-                    !text.contains(macos_only),
-                    "Windows report contains {macos_only}: {text}"
-                );
-            }
-        }
     }
 
     #[test]
@@ -7648,45 +7380,6 @@ mod tests {
                 assert!(!text.contains(banned), "{text:?} contains {banned:?}");
             }
         }
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    #[test]
-    fn diagnose_tcc_section_reports_accessibility_scope_when_present() {
-        let with_scope = serde_json::json!({
-            "accessibility": true,
-            "accessibility_scope": "per_app",
-            "screen_recording": true,
-            "direct_capture_status": "not_checked",
-        });
-        let section = format_diagnose_tcc_section(Some(&with_scope));
-        assert!(
-            section.contains("accessibility     (AXIsProcessTrusted): true\n"),
-            "{section}"
-        );
-        assert!(
-            section.contains("accessibility scope: per_app\n"),
-            "{section}"
-        );
-
-        let without_scope = serde_json::json!({
-            "accessibility": true,
-            "screen_recording": false,
-            "direct_capture_status": "not_checked",
-        });
-        let legacy = format_diagnose_tcc_section(Some(&without_scope));
-        assert!(!legacy.contains("accessibility scope"), "{legacy}");
-
-        let unavailable = format_diagnose_tcc_section(None);
-        assert!(
-            unavailable
-                .contains("accessibility     (AXIsProcessTrusted): unknown (daemon unavailable)"),
-            "{unavailable}"
-        );
-        assert!(
-            !unavailable.contains("accessibility scope"),
-            "{unavailable}"
-        );
     }
 
     /// #4802: `call` does not start a daemon. Its hint names a start that

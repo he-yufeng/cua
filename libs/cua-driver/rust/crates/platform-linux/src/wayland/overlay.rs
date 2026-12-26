@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{mpsc::Receiver, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use super::connection::{client_state, ignore_events, Client, Global, Globals};
 use crate::overlay::{self, Command, RenderMap, OVERLAY};
 use cua_driver_core::agent_cursor::OverlayUnavailableReason;
 use cursor_overlay::{
@@ -703,7 +704,6 @@ pub(crate) fn owner_thread(
     let Some(first_command) = wait_for_renderer_command(&rx, render) else {
         return Ok(());
     };
-    let mut state = OverlayState::new();
     OVERLAY.state.mark_starting();
 
     dbg("connecting after positioned cursor command");
@@ -712,11 +712,22 @@ pub(crate) fn owner_thread(
             .state
             .mark_unavailable(OverlayUnavailableReason::NoDisplay);
     })?;
-    let mut queue = conn.new_event_queue::<OverlayState>();
-    let qh = queue.handle();
-    let _registry = conn.display().get_registry(&qh, ());
+    render_on(conn, first_command, &rx, render)
+}
 
-    queue.roundtrip(&mut state)?;
+/// Draw every cursor of `render` on `conn` until the command queue closes.
+fn render_on(
+    conn: Connection,
+    first_command: Command,
+    rx: &Receiver<Command>,
+    render: &Mutex<Option<RenderMap>>,
+) -> anyhow::Result<()> {
+    let Client {
+        mut queue,
+        mut state,
+        ..
+    } = Client::open(conn, OverlayState::new(), None)?;
+    let qh = queue.handle();
 
     state.compositor.clone().ok_or_else(|| {
         OVERLAY
@@ -818,7 +829,7 @@ pub(crate) fn owner_thread(
             let changed = overlay::process_render_wake(
                 map,
                 first,
-                &rx,
+                rx,
                 elapsed,
                 timeout && !frame_tick,
                 frame_tick,
@@ -1083,84 +1094,39 @@ fn output_label(state: &OverlayState, id: u32) -> String {
 
 // ── Wayland Dispatch impls ───────────────────────────────────────────────
 
-impl Dispatch<wl_registry::WlRegistry, ()> for OverlayState {
-    fn event(
-        state: &mut Self,
-        registry: &wl_registry::WlRegistry,
-        event: wl_registry::Event,
-        _data: &(),
-        _conn: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        match event {
-            wl_registry::Event::Global {
-                name,
-                interface,
-                version,
-            } => {
-                match interface.as_str() {
-                    "wl_compositor" => {
-                        state.compositor =
-                            Some(registry.bind::<WlCompositor, _, _>(name, version.min(6), qh, ()));
-                    }
-                    "wl_shm" => {
-                        state.shm =
-                            Some(registry.bind::<WlShm, _, _>(name, version.min(1), qh, ()));
-                    }
-                    "wl_output" => {
-                        let output = registry.bind::<WlOutput, _, _>(
-                            name,
-                            version.min(4),
-                            qh,
-                            OutputData { id: name },
-                        );
-                        state.outputs.insert(name, NativeOutput::new(output));
-                        state.topology_dirty = true;
-                    }
-                    "zwlr_layer_shell_v1" => {
-                        state.layer_shell = Some(registry.bind::<ZwlrLayerShellV1, _, _>(
-                            name,
-                            version.min(4),
-                            qh,
-                            (),
-                        ));
-                    }
-                    "zxdg_output_manager_v1" => {
-                        state.xdg_output_manager =
-                            Some(registry.bind::<ZxdgOutputManagerV1, _, _>(
-                                name,
-                                version.min(3),
-                                qh,
-                                (),
-                            ));
-                    }
-                    _ => {}
-                }
-                ensure_output_resources(state, qh);
+impl Globals for OverlayState {
+    fn global(&mut self, global: Global<'_, Self>) {
+        global.bind_to(&mut self.compositor, 6);
+        global.bind_to(&mut self.shm, 1);
+        global.bind_to(&mut self.layer_shell, 4);
+        global.bind_to(&mut self.xdg_output_manager, 3);
+        if let Some(output) = global.bind_with(4, OutputData { id: global.name }) {
+            self.outputs.insert(global.name, NativeOutput::new(output));
+            self.topology_dirty = true;
+        }
+        ensure_output_resources(self, global.qh);
+    }
+
+    fn removed(&mut self, name: u32) {
+        self.painted_outputs.remove(&name);
+        self.initialized_outputs.remove(&name);
+        if let Some(mut output) = self.outputs.remove(&name) {
+            output.destroy_surfaces();
+            // wl_output.release was added in v3. On an older generic
+            // wlroots compositor, dropping the client proxy is the only
+            // valid cleanup; issuing the newer request would be a
+            // protocol error.
+            if output.output.version() >= 3 {
+                output.output.release();
             }
-            wl_registry::Event::GlobalRemove { name } => {
-                state.painted_outputs.remove(&name);
-                state.initialized_outputs.remove(&name);
-                if let Some(mut output) = state.outputs.remove(&name) {
-                    output.destroy_surfaces();
-                    // wl_output.release was added in v3. On an older generic
-                    // wlroots compositor, dropping the client proxy is the only
-                    // valid cleanup; issuing the newer request would be a
-                    // protocol error.
-                    if output.output.version() >= 3 {
-                        output.output.release();
-                    }
-                    state.topology_dirty = true;
-                }
-            }
-            _ => {}
+            self.topology_dirty = true;
         }
     }
 }
 
-wayland_client::delegate_noop!(OverlayState: ignore WlCompositor);
-
-wayland_client::delegate_noop!(OverlayState: ignore WlShm);
+client_state!(OverlayState);
+ignore_events!(OverlayState: WlCompositor, WlShm, WlShmPool, WlSurface, WlRegion,
+    ZxdgOutputManagerV1, ZwlrLayerShellV1);
 
 impl Dispatch<WlOutput, OutputData> for OverlayState {
     fn event(
@@ -1201,8 +1167,6 @@ impl Dispatch<WlOutput, OutputData> for OverlayState {
     }
 }
 
-wayland_client::delegate_noop!(OverlayState: ignore ZxdgOutputManagerV1);
-
 impl Dispatch<ZxdgOutputV1, OutputData> for OverlayState {
     fn event(
         state: &mut Self,
@@ -1231,8 +1195,6 @@ impl Dispatch<ZxdgOutputV1, OutputData> for OverlayState {
         }
     }
 }
-
-wayland_client::delegate_noop!(OverlayState: ignore ZwlrLayerShellV1);
 
 impl Dispatch<ZwlrLayerSurfaceV1, LayerData> for OverlayState {
     fn event(
@@ -1279,10 +1241,6 @@ impl Dispatch<ZwlrLayerSurfaceV1, LayerData> for OverlayState {
     }
 }
 
-wayland_client::delegate_noop!(OverlayState: ignore WlSurface);
-
-wayland_client::delegate_noop!(OverlayState: ignore WlShmPool);
-
 impl Dispatch<WlBuffer, ()> for OverlayState {
     fn event(
         state: &mut Self,
@@ -1298,8 +1256,6 @@ impl Dispatch<WlBuffer, ()> for OverlayState {
         }
     }
 }
-
-wayland_client::delegate_noop!(OverlayState: ignore WlRegion);
 
 #[cfg(test)]
 mod tests {
@@ -2038,6 +1994,186 @@ mod tests {
             .unwrap();
         drop(tx);
         assert!(owner_thread(rx, &cold_render()).is_ok());
+    }
+
+    /// A layer-shell compositor with one 1280x720 output. Reports whether each
+    /// frame committed to the overlay's surface has a painted pixel, until the
+    /// client disconnects.
+    fn serve_layer_shell(
+        mut stream: std::os::unix::net::UnixStream,
+        frames: &std::sync::mpsc::Sender<bool>,
+    ) {
+        use super::super::cua_compositor_capture::recv_with_fd;
+        use super::super::fake_pointer::{global_event, message, word};
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+
+        const GLOBALS: [(&str, u32); 4] = [
+            ("wl_compositor", 6),
+            ("wl_shm", 1),
+            ("zwlr_layer_shell_v1", 4),
+            ("wl_output", 4),
+        ];
+        let words = |words: &[u32]| -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_ne_bytes()).collect()
+        };
+        let mut objects = HashMap::from([(1, "wl_display")]);
+        let mut files = HashMap::new();
+        let (mut received, mut pending) = (Vec::new(), Vec::new());
+        let (mut fd, mut attached, mut layer_surface) = (None, 0, 0);
+        let mut chunk = [0u8; 4096];
+        loop {
+            while received.len() < 8 || received.len() < (word(&received, 1) >> 16) as usize {
+                match recv_with_fd(stream.as_raw_fd(), &mut chunk) {
+                    Ok((0, _)) | Err(_) => return,
+                    Ok((read, sent)) => {
+                        received.extend_from_slice(&chunk[..read]);
+                        fd = sent.or(fd);
+                    }
+                }
+            }
+            let size = (word(&received, 1) >> 16) as usize;
+            let request: Vec<u8> = received.drain(..size).collect();
+            let object = word(&request, 0);
+            let arg = |index: usize| word(&request, index + 2);
+            match (objects.get(&object).copied(), word(&request, 1) & 0xffff) {
+                (Some("wl_display"), 0) => {
+                    pending.extend(message(arg(0), 0, &words(&[0])));
+                    pending.extend(message(1, 1, &words(&[arg(0)])));
+                    if stream.write_all(&pending).is_err() {
+                        return;
+                    }
+                    pending.clear();
+                }
+                (Some("wl_display"), 1) => {
+                    objects.insert(arg(0), "wl_registry");
+                    for (name, (interface, version)) in (1..).zip(GLOBALS) {
+                        pending.extend(global_event(arg(0), name, interface, version));
+                    }
+                }
+                (Some("wl_registry"), 0) => {
+                    let id = word(&request, size / 4 - 1);
+                    let interface = GLOBALS[arg(0) as usize - 1].0;
+                    objects.insert(id, interface);
+                    if interface == "wl_output" {
+                        pending.extend(message(id, 1, &words(&[1, 1280, 720, 60_000])));
+                        pending.extend(message(id, 2, &[]));
+                    }
+                }
+                (Some("wl_compositor"), 0) => {
+                    objects.insert(arg(0), "wl_surface");
+                }
+                (Some("zwlr_layer_shell_v1"), 0) => layer_surface = arg(0),
+                (Some("wl_shm"), 0) => {
+                    objects.insert(arg(0), "wl_shm_pool");
+                    files.insert(arg(0), std::fs::File::from(fd.take().unwrap()));
+                }
+                (Some("wl_shm_pool"), 0) => {
+                    let file = files.remove(&object).unwrap();
+                    files.insert(arg(0), file);
+                }
+                (Some("wl_surface"), 1) => attached = arg(0),
+                // The first commit has no buffer and asks for a size.
+                (Some("wl_surface"), 6) if attached == 0 => {
+                    pending.extend(message(layer_surface, 0, &words(&[1, 1280, 720])));
+                }
+                (Some("wl_surface"), 6) => {
+                    let file = files.remove(&attached).unwrap();
+                    let _ = frames.send(has_painted_pixel(&file));
+                    pending.extend(message(attached, 0, &[]));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Unpainted pixels were never written, so only painted ones take space.
+    fn has_painted_pixel(file: &std::fs::File) -> bool {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::FileExt;
+        // SAFETY: seeks a descriptor this function borrows.
+        let start = unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_DATA) };
+        let mut pixels = vec![0; file.metadata().unwrap().len() as usize];
+        start >= 0
+            && file
+                .read_at(&mut pixels, start as u64)
+                .is_ok_and(|read| pixels[..read].iter().any(|byte| *byte != 0))
+    }
+
+    #[test]
+    fn a_disabled_overlay_clears_and_parks_then_paints_every_frame_of_the_next_glide() {
+        // The renderer reports to this process's one overlay host.
+        const CHILD: &str = "CUA_TEST_RE_ENABLED_OVERLAY";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "wayland::overlay::tests::a_disabled_overlay_clears_and_parks_then_paints_every_frame_of_the_next_glide",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (sender, frames) = std::sync::mpsc::channel();
+        let compositor = std::thread::spawn(move || serve_layer_shell(server, &sender));
+        let command = |cmd| {
+            Command::Message(OverlayMsg::Cmd(KeyedOverlayCommand {
+                key: "agent".into(),
+                cmd,
+            }))
+        };
+        let glide = move |x, y| {
+            command(OverlayCommand::MoveTo {
+                x,
+                y,
+                end_heading_radians: std::f64::consts::FRAC_PI_4,
+                target: None,
+            })
+        };
+        let mut render = render_map();
+        let motion = cursor_overlay::MotionConfig {
+            glide_duration_ms: 700.0,
+            idle_hide_ms: 0.0,
+            ..Default::default()
+        };
+        render.apply_command("agent".into(), OverlayCommand::SetMotion(motion));
+        let (commands, rx) = bounded(16);
+        let owner = std::thread::spawn(move || {
+            render_on(
+                Connection::from_socket(client).unwrap(),
+                glide(500.0, 360.0),
+                &rx,
+                &Mutex::new(Some(render)),
+            )
+        });
+        // The frames up to the first half second without one: it parked.
+        let until_parked = || -> Vec<bool> {
+            let next = || frames.recv_timeout(Duration::from_millis(500)).ok();
+            let frames: Vec<bool> = std::iter::from_fn(next).take(1_000).collect();
+            assert!(frames.len() < 1_000, "the overlay never parks");
+            frames
+        };
+
+        assert_eq!(until_parked().last(), Some(&true), "the first glide");
+        commands
+            .send(command(OverlayCommand::SetEnabled(false)))
+            .unwrap();
+        assert_eq!(until_parked(), [false], "one frame clears the output");
+
+        commands
+            .send(command(OverlayCommand::SetEnabled(true)))
+            .unwrap();
+        commands.send(glide(900.0, 600.0)).unwrap();
+        let resumed = until_parked();
+        assert!(resumed.len() > 5, "the glide took {} frames", resumed.len());
+        assert!(resumed.iter().all(|painted| *painted), "{resumed:?}");
+        drop(commands);
+        owner.join().unwrap().unwrap();
+        compositor.join().unwrap();
     }
 
     #[test]

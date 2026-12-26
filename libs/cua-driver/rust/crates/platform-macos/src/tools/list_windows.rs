@@ -12,13 +12,25 @@ pub(super) fn windows(filter: WindowFilter) -> Result<WindowList, ToolResult> {
         Some(pid) => crate::windows::pid_windows_with_space_snapshot(pid, on_screen_only),
         None => crate::windows::listed_windows_with_space_snapshot(on_screen_only),
     };
+    windows_from_enumeration(filter.app, enumeration, crate::window_kind::classify)
+}
+
+fn windows_from_enumeration(
+    app_filter: Option<String>,
+    enumeration: crate::windows::WindowEnumeration,
+    classify: impl FnOnce(
+        &mut Vec<crate::windows::WindowInfo>,
+        bool,
+        Option<&[crate::windows::WindowDescription]>,
+    ),
+) -> Result<WindowList, ToolResult> {
     let current_space_id = enumeration.current_space_id;
     let mut windows = enumeration.windows;
 
     // The driver's own windows (the agent cursor overlay) are not targets.
     let own_pid = std::process::id() as i32;
     windows.retain(|w| w.pid != own_pid);
-    if let Some(filter) = filter.app {
+    if let Some(filter) = app_filter {
         let mut owners = std::collections::HashMap::new();
         windows.retain(|w| {
             let (bundle_id, bundle_names) = owners.entry(w.pid).or_insert_with(|| {
@@ -33,7 +45,7 @@ pub(super) fn windows(filter: WindowFilter) -> Result<WindowList, ToolResult> {
             cua_driver_core::tool_args::app_filter_matches(&filter, &names, bundle_id.as_deref())
         });
     }
-    crate::window_kind::classify(
+    classify(
         &mut windows,
         current_space_id.is_some(),
         enumeration.all_descriptions.as_deref(),
@@ -175,5 +187,22 @@ mod tests {
         let record: cua_driver_contract::WindowInfo =
             serde_json::from_value(tagged).expect("record matches the contract");
         assert_eq!(record.kind.as_deref(), Some("window_sharing_indicator"));
+    }
+
+    #[test]
+    fn listing_visible_windows_does_not_warm_shareable_content_cache() {
+        let enumeration = crate::windows::WindowEnumeration {
+            windows: vec![
+                window(1, 100, "A", "visible", true),
+                window(2, std::process::id() as i32, "Self", "overlay", true),
+            ],
+            current_space_id: Some(1),
+            all_descriptions: None,
+        };
+        let list = windows_from_enumeration(None, enumeration, |_, _, _| {})
+            .expect("window listing succeeds");
+        assert_eq!(list.records.len(), 1);
+        assert_eq!(list.records[0]["window_id"], 1);
+        assert!(crate::capture::shareable_content_cache_is_idle_for_test());
     }
 }

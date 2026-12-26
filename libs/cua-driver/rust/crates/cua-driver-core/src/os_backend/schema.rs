@@ -138,10 +138,11 @@ impl Operation {
                     y`. Sends a real wheel event at that point, so it scrolls whatever is under it. The only way to \
                     scroll nested `overflow:auto` regions in web views.\n- Keystroke: no target, just pid + \
                     direction. PageDown/PageUp (by='page') or arrows (by='line') on the focused \
-                    scroller.\n\nElectron/Chromium windows drop background wheel events: there a background scroll \
-                    reveals the content just past the edge of the scroll container under the target through \
-                    accessibility (about `amount` notches); `delivery_mode:\"foreground\"` is the \
-                    fallback.\n`amount` is wheel notches (targeted) or key repetitions (keystroke).",
+                    scroller.\n\nElectron windows, and Chromium browser windows that are not in front, drop \
+                    background wheel events and keystrokes. A background scroll there sends nothing and \
+                    returns `background_unavailable`: scroll the page with `browser`, or use \
+                    `bring_to_front` or `delivery_mode:\"foreground\"` if the window may come \
+                    forward.\n`amount` is wheel notches (targeted) or key repetitions (keystroke).",
             },
             Drag => match platform {
                 Linux => "Drag between window screenshot points. The X11 background virtual pointer (mpx_pointer) holds \
@@ -945,9 +946,10 @@ impl Operation {
             Windows => {
                 if matches!(self, Click) {
                     properties["action"] = json!({"type": "string",
-                        "description": "Accessibility action for an element_token target. \"expand\" opens the \
-                        element through UIA ExpandCollapsePattern, or clicks the dropdown half of an MSAA split \
-                        button. Omit for the default invoke."});
+                        "description": "Accessibility action for an element_token target. \"select\" invokes UIA \
+                        SelectionItemPattern for a single left click without modifiers, \"expand\" or \
+                        \"collapse\" invokes UIA ExpandCollapsePattern. For MSAA split buttons, \"expand\" \
+                        clicks the dropdown half. Omit for the default invoke."});
                 }
                 if matches!(self, SetValue) {
                     properties["delivery_mode"] = delivery_mode(platform);

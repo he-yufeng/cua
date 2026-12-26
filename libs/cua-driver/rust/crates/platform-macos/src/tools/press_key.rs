@@ -13,9 +13,10 @@ use serde_json::Value;
 
 use crate::ax::bindings::{copy_bool_attr, copy_string_attr, AXUIElementRef};
 use crate::ax::exact_target::addressed_or_focused;
-use crate::key_focus_guard::{menu_would_raise, stacked, KEY_FOCUS};
-use crate::window_change_detector::WindowChangeDetector;
+use crate::key_focus_guard::menu_would_raise;
 use cua_driver_core::pacing::poll_until;
+
+use super::action_common::{input_refusal, run_guarded, run_input};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct AxKeyState {
@@ -49,7 +50,7 @@ fn validate_post_target(pid: i32) -> anyhow::Result<()> {
 }
 
 fn read_ax_key_state(pid: i32, window_id: Option<u32>, element_ptr: usize) -> Option<AxKeyState> {
-    if super::type_text::target_in_web_area(pid, Some((element_ptr, None)), window_id) {
+    if super::type_text::target_in_web_area(pid, Some(element_ptr), window_id) {
         return None;
     }
     let element = element_ptr as AXUIElementRef;
@@ -193,9 +194,9 @@ fn popup_key_refusal(
     let owned = addressed_or_focused(pid, Some(window_id), element_ptr)?;
     let element = *owned;
     (unsafe { copy_string_attr(element, "AXRole") }.as_deref() == Some("AXPopUpButton")
-        && !super::set_value::popup_menu_is_open(element)
+        && !super::popup::popup_menu_is_open(element)
         && menu_would_raise(pid, window_id, windows)
-        && !super::set_value::is_page_drawn_dropdown(pid, window_id, element))
+        && !super::popup::is_page_drawn_dropdown(pid, window_id, element))
     .then(|| {
         let current = unsafe { copy_string_attr(element, "AXValue") }.unwrap_or_default();
         let label = super::menu_raise::label(element);
@@ -240,7 +241,7 @@ pub(super) fn press_background_key(
     modifiers: &[&str],
 ) -> anyhow::Result<()> {
     let Some(route) = crate::windows::PanelRoute::find(pid, Some(wid), true) else {
-        return crate::input::keyboard::press_key(pid, key, modifiers);
+        return crate::input::keyboard::press_key_direct(pid, key, modifiers);
     };
     if !crate::input::keyboard::press_key_while(route.recipient, key, modifiers, || {
         route.holds(pid, Some(wid))
@@ -251,16 +252,13 @@ pub(super) fn press_background_key(
 }
 
 fn delivery_failed(error: anyhow::Error) -> ToolResult {
-    if let Some(refusal) = crate::security_prompt::tool_result(&error) {
+    if let Some(refusal) = input_refusal(&error) {
         return refusal;
     }
-    if let Some(refusal) = crate::input::skylight::foreground_target_tool_result(&error) {
-        return refusal;
-    }
-    if let Some(refusal) = super::key_focus_unconfirmed_error(&error) {
-        return refusal;
-    }
-    let message = format!("press_key delivery failed: {error}");
+    let message = format!(
+        "press_key delivery failed: {error}. Read the window with get_window_state before \
+         sending the key again"
+    );
     ToolResult::error(&message).with_structured(serde_json::json!({
         "code": "delivery_failed",
         "message": message,
@@ -327,22 +325,18 @@ impl super::backend::Native {
             let key_for_input = key.clone();
             super::cursor_tools::position_desktop_keyboard_cursor(&self.state, &call).await;
             let prompt = call.prompt;
-            let result = spawn_blocking(move || {
-                let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-                crate::input::keyboard::press_key_global(prompt, &key_for_input, &modifier_refs)
+            let pressed = run_input("desktop press_key", move || {
+                let modifiers: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+                crate::input::keyboard::press_key_global(prompt, &key_for_input, &modifiers)
             })
             .await;
-            return match result {
-                Ok(Ok(())) => cua_driver_core::os_backend::desktop_input_result(
+            crate::apps::invalidate_frontmost_pid_cache();
+            return match pressed {
+                Ok(()) => cua_driver_core::os_backend::desktop_input_result(
                     format!("Pressed '{key}' on the desktop."),
                     "hid",
                 ),
-                Ok(Err(error)) => {
-                    crate::security_prompt::tool_result(&error).unwrap_or_else(|| {
-                        ToolResult::error(format!("desktop press_key failed: {error}"))
-                    })
-                }
-                Err(error) => ToolResult::error(format!("desktop press_key task failed: {error}")),
+                Err(failure) => failure,
             };
         }
         let pid = pid as i32;
@@ -467,11 +461,13 @@ impl super::backend::Native {
                 .await
                 {
                     super::menu_equivalent::BackgroundMenuDispatch::Handled(result) => {
+                        crate::apps::invalidate_frontmost_pid_cache();
                         return result;
                     }
                     super::menu_equivalent::BackgroundMenuDispatch::FallThrough(scope) => {
                         if scope.is_some() {
                             action_snapshot.invalidate_after_mutation();
+                            crate::apps::invalidate_frontmost_pid_cache();
                         }
                         key_scope = scope;
                     }
@@ -515,27 +511,18 @@ impl super::backend::Native {
                 let action = super::window_keyboard_action(
                     cua_driver_core::background_input::BackgroundAction::GenericKey,
                 );
-                let initial_window = action_snapshot.cached_window_description(wid).cloned();
-                let outcome = match super::gate_background_keys_with_window(
+                let gate = super::gate_from_snapshot(
+                    &mut action_snapshot,
                     pid,
                     wid,
                     pre_focus_ptr,
                     action,
                     locked_input,
-                    initial_window,
-                )
-                .await
-                {
-                    Ok(outcome) => outcome,
+                );
+                match gate.await {
+                    Ok(under_lock) => under_lock,
                     Err(refusal) => return refusal,
-                };
-                if outcome.retried {
-                    action_snapshot.invalidate_after_mutation();
                 }
-                if let Some(window) = outcome.window {
-                    action_snapshot.seed_window_description(window);
-                }
-                outcome.under_lock
             }
             None => false,
         };
@@ -545,10 +532,20 @@ impl super::backend::Native {
         // Under a lock it cannot be confirmed, and the caller accepted that.
         let _key_scope = match key_scope {
             Some(scope) => Some(scope),
-            None => match super::acquire_key_scope(pid, window_id, fg || under_lock).await {
-                Ok(scope) => scope,
-                Err(refusal) => return refusal,
-            },
+            None => {
+                let known_focused = action_snapshot.cached_focused_window();
+                match super::acquire_key_scope_with_focused(
+                    pid,
+                    window_id,
+                    fg || under_lock,
+                    known_focused,
+                )
+                .await
+                {
+                    Ok(scope) => scope,
+                    Err(refusal) => return refusal,
+                }
+            }
         };
         if action_snapshot.on_screen().as_deref().is_some()
             && _key_scope.as_ref().is_some_and(|scope| {
@@ -636,121 +633,98 @@ impl super::backend::Native {
         // so any reflex activations it triggers are caught by both the
         // wildcard snapshot suppressor and the targeted FocusGuard lease.
         let prior_front = action_snapshot.prior_front();
-        let snapshot = WindowChangeDetector::snapshot_with_windows(
-            prior_front,
-            action_snapshot.on_screen_mut(),
-        );
         let prompt = call.prompt;
-
-        let result = KEY_FOCUS.suppressed(
+        let (result, changes) = run_guarded(
             (!fg).then_some(pid),
             prior_front,
             "press_key.CGEvent",
-            action_snapshot.on_screen().as_deref().map(stacked),
-            || async move {
-                spawn_blocking(move || {
-                    let pre_focus_ptr = pre_focus_guard.as_ref().map(|guard| guard.as_ptr());
-                    let m: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-                    // Foreground rung: keep the exact target frontmost through a genuine
-                    // physical HID key down/up pair, then restore. PID-routed events without the
-                    // authentication envelope reach NSMenu, but Chromium/Electron may
-                    // silently discard them even while frontmost; the guarded HID route
-                    // is accepted by both. Skipped when px-focus already handled the
-                    // target-specific foreground transition.
-                    if fg && !px_focus {
-                        cua_driver_core::desktop_state::desktop().note_activation();
-                        let wid = window_id.ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "delivery_mode=foreground requires window_id for press_key"
-                            )
-                        })?;
-                        // A sheet the Open and Save Panel Service draws takes its
-                        // keys in that process; the HID queue only reaches the
-                        // app that owns the frame.
-                        if let Some(route) =
-                            crate::windows::PanelRoute::find(pid, Some(wid), true)
-                        {
-                            return dispatch_with_ax_oracle(pid, window_id, pre_focus_ptr, || {
-                                if crate::input::keyboard::press_key_while(
-                                    route.recipient,
-                                    &key,
-                                    &m,
-                                    || route.holds(pid, Some(wid)),
-                                )? {
-                                    Ok(())
-                                } else {
-                                    anyhow::bail!(
-                                        "the panel closed before the key was sent, so nothing was sent"
-                                    )
-                                }
-                            });
-                        }
+            action_snapshot.on_screen_mut(),
+            move || {
+                let pre_focus_ptr = pre_focus_guard.as_ref().map(|guard| guard.as_ptr());
+                let m: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+                // Foreground rung: keep the exact target frontmost through a genuine
+                // physical HID key down/up pair, then restore. PID-routed events without the
+                // authentication envelope reach NSMenu, but Chromium/Electron may
+                // silently discard them even while frontmost; the guarded HID route
+                // is accepted by both. Skipped when px-focus already handled the
+                // target-specific foreground transition.
+                if fg && !px_focus {
+                    cua_driver_core::desktop_state::desktop().note_activation();
+                    let wid = window_id.ok_or_else(|| {
+                        anyhow::anyhow!("delivery_mode=foreground requires window_id for press_key")
+                    })?;
+                    // A sheet the Open and Save Panel Service draws takes its
+                    // keys in that process; the HID queue only reaches the
+                    // app that owns the frame.
+                    if let Some(route) = crate::windows::PanelRoute::find(pid, Some(wid), true) {
                         return dispatch_with_ax_oracle(pid, window_id, pre_focus_ptr, || {
-                            crate::input::skylight::with_foreground_hid_activation(
-                                pid as libc::pid_t,
-                                wid,
-                                || {
-                                    // Activation may replace the first responder; confirm inside the HID guard.
-                                    crate::input::ax_actions::with_confirmed_key_focus(
-                                        pre_focus_ptr,
-                                        crate::input::ax_actions::focus_element,
-                                        |target| {
-                                            crate::input::ax_actions::element_has_keyboard_focus(
-                                                pid, target,
-                                            )
-                                        },
-                                        || {
-                                            crate::input::keyboard::press_key_bare_global(
-                                                prompt, pid, &key, &m,
-                                            )
-                                        },
-                                    )
-                                },
-                            )
+                            if crate::input::keyboard::press_key_while(
+                                route.recipient,
+                                &key,
+                                &m,
+                                || route.holds(pid, Some(wid)),
+                            )? {
+                                Ok(())
+                            } else {
+                                anyhow::bail!(
+                                    "the panel closed before the key was sent, so nothing was sent"
+                                )
+                            }
                         });
                     }
-                    // locked_input under a lock: the key alone, only while the
-                    // gate still holds, with nothing read back.
-                    if let Some(wid) = window_id.filter(|_| under_lock) {
-                        if !crate::input::keyboard::press_key_while(pid, &key, &m, || {
-                            super::locked_keys_may_send(pid, wid)
-                        })? {
-                            anyhow::bail!("{}", super::LOCKED_KEYS_STOPPED);
-                        }
-                        return Ok(false);
-                    }
-                    // background (default): auth-envelope post, no raise.
-                    dispatch_with_ax_oracle(pid, window_id, pre_focus_ptr, || {
-                        crate::input::ax_actions::with_confirmed_key_focus(
-                            pre_focus_ptr,
-                            crate::input::ax_actions::focus_element,
-                            |target| {
-                                crate::input::ax_actions::element_has_keyboard_focus(pid, target)
-                            },
-                            || match window_id {
-                                Some(wid) if !fg && !locked_input => {
-                                    press_background_key(pid, wid, &key, &m)
-                                }
-                                _ => crate::input::keyboard::press_key(pid, &key, &m),
+                    return dispatch_with_ax_oracle(pid, window_id, pre_focus_ptr, || {
+                        crate::input::skylight::with_foreground_hid_activation_verified_owner(
+                            pid as libc::pid_t,
+                            wid,
+                            || {
+                                // Activation may replace the first responder; confirm inside the HID guard.
+                                crate::input::ax_actions::with_confirmed_key_focus(
+                                    pre_focus_ptr,
+                                    crate::input::ax_actions::focus_element,
+                                    |target| {
+                                        crate::input::ax_actions::element_has_keyboard_focus(
+                                            pid, target,
+                                        )
+                                    },
+                                    || {
+                                        crate::input::keyboard::press_key_bare_global(
+                                            prompt, pid, &key, &m,
+                                        )
+                                    },
+                                )
                             },
                         )
-                    })
+                    });
+                }
+                // locked_input under a lock: the key alone, only while the
+                // gate still holds, with nothing read back.
+                if let Some(wid) = window_id.filter(|_| under_lock) {
+                    if !crate::input::keyboard::press_key_while(pid, &key, &m, || {
+                        super::locked_keys_may_send(pid, wid)
+                    })? {
+                        anyhow::bail!("{}", super::LOCKED_KEYS_STOPPED);
+                    }
+                    return Ok(false);
+                }
+                // background (default): auth-envelope post, no raise.
+                dispatch_with_ax_oracle(pid, window_id, pre_focus_ptr, || {
+                    crate::input::ax_actions::with_confirmed_key_focus(
+                        pre_focus_ptr,
+                        crate::input::ax_actions::focus_element,
+                        |target| crate::input::ax_actions::element_has_keyboard_focus(pid, target),
+                        || match window_id {
+                            Some(wid) if !fg && !locked_input => {
+                                press_background_key(pid, wid, &key, &m)
+                            }
+                            _ => crate::input::keyboard::press_key(pid, &key, &m),
+                        },
+                    )
                 })
-                .await
             },
         )
         .await;
 
-        let changes = snapshot.detect_async().await;
-
-        let delivery_outcome = match result {
-            Ok(result) => map_delivery_outcome(result),
-            Err(error) => {
-                PressKeyDeliveryOutcome::Failed(anyhow::anyhow!("posting task failed: {error}"))
-            }
-        };
-
-        match delivery_outcome {
+        match map_delivery_outcome(result) {
             outcome @ (PressKeyDeliveryOutcome::Confirmed
             | PressKeyDeliveryOutcome::Unverifiable) => {
                 let confirmed = matches!(outcome, PressKeyDeliveryOutcome::Confirmed);
@@ -789,6 +763,7 @@ impl super::backend::Native {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::key_focus_guard::stacked;
 
     #[test]
     fn paste_combo_detection() {

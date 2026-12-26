@@ -17,7 +17,7 @@ use serde_json::Value;
 #[cfg(test)]
 use std::sync::Arc;
 
-use super::click::BackgroundPixelFocus;
+use super::action_common::{input_refusal, run_input, BackgroundPixelFocus, KnownTarget};
 #[cfg(test)]
 use super::ToolState;
 use crate::apps;
@@ -68,7 +68,7 @@ impl super::backend::Native {
                 cursor_overlay::OverlayCommand::SetPressed(true),
             );
 
-            let result = spawn_blocking(move || {
+            let dragged = run_input("desktop drag", move || {
                 let modifiers: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 let drag = Drag {
                     from: Aim::desktop(from_x, from_y),
@@ -81,28 +81,25 @@ impl super::backend::Native {
                 drag_foreground(prompt, 0, drag, observe(cursor_for_drag))
             })
             .await;
+            apps::invalidate_frontmost_pid_cache();
             crate::cursor::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::SetPressed(false),
             );
-            if matches!(&result, Ok(Ok(()))) {
-                self.state
-                    .cursor_registry
-                    .update_position(&cursor_key, to_x, to_y);
+            if let Err(failure) = dragged {
+                return failure;
             }
-            return match result {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "Dragged desktop from ({from_x:.1}, {from_y:.1}) to ({to_x:.1}, {to_y:.1})."
-                ))
-                .with_structured(serde_json::json!({
-                    "scope": "desktop",
-                    "path": "hid",
-                    "effect": "unverifiable"
-                })),
-                Ok(Err(error)) => crate::security_prompt::tool_result(&error)
-                    .unwrap_or_else(|| ToolResult::error(format!("desktop drag failed: {error}"))),
-                Err(error) => ToolResult::error(format!("desktop drag task failed: {error}")),
-            };
+            self.state
+                .cursor_registry
+                .update_position(&cursor_key, to_x, to_y);
+            return ToolResult::text(format!(
+                "Dragged desktop from ({from_x:.1}, {from_y:.1}) to ({to_x:.1}, {to_y:.1})."
+            ))
+            .with_structured(serde_json::json!({
+                "scope": "desktop",
+                "path": "hid",
+                "effect": "unverifiable"
+            }));
         };
         let pid = pid as i32;
         let delivery_mode = call.delivery;
@@ -216,15 +213,16 @@ impl super::backend::Native {
                 .flatten()
         };
         // Move/drop `pre_drag_windows` here so the snapshot cannot be reused
-        // after `BackgroundPixelFocus::enter_with_windows` activates or sleeps.
+        // after `BackgroundPixelFocus::enter` activates or sleeps.
         let focus = if fg {
             drop(pre_drag_windows);
             None
         } else {
-            match BackgroundPixelFocus::enter_with_windows(
+            match BackgroundPixelFocus::enter(
                 undo,
                 (pid, wid),
                 prior_front,
+                KnownTarget::default(),
                 &cursor_key,
                 pre_drag_windows,
             )
@@ -326,11 +324,13 @@ impl super::backend::Native {
                 .update_position(&cursor_key, to_sx, to_sy);
         }
 
+        apps::invalidate_frontmost_pid_cache();
         if let Some(focus) = focus {
             focus.restore().await;
         }
 
         let changes = snapshot.detect_async().await;
+        apps::invalidate_frontmost_pid_cache();
 
         crate::cursor::overlay::send_command(
             cursor_key.clone(),
@@ -442,7 +442,7 @@ impl super::backend::Native {
             .await
             .ok()
             .flatten();
-        let front_after = apps::frontmost_pid();
+        let front_after = apps::frontmost_pid_fresh();
         let restored_frontmost = prior_front.is_none() || front_after == prior_front;
         let restored_pointer = match (pointer_before, pointer_after) {
             (Some((bx, by)), Some((ax, ay))) => Some((bx - ax).hypot(by - ay) <= 1.0),
@@ -703,9 +703,7 @@ fn drag_and_drop_session_result(pid: i32, wid: u32, suffix: String) -> ToolResul
 }
 
 fn delivery_failed(error: anyhow::Error) -> ToolResult {
-    crate::security_prompt::tool_result(&error)
-        .or_else(|| crate::input::skylight::foreground_target_tool_result(&error))
-        .unwrap_or_else(|| ToolResult::error(format!("drag failed: {error}")))
+    input_refusal(&error).unwrap_or_else(|| ToolResult::error(format!("drag failed: {error}")))
 }
 
 fn window_id_required(foreground: bool) -> ToolResult {

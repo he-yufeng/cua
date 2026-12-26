@@ -3,8 +3,8 @@
 
 use cua_driver_contract::Platform;
 use cua_driver_core::accessibility::Projection;
+use cua_driver_core::observations::{FrameUpdate, Rows, WindowGeometry};
 use cua_driver_core::os_backend::WindowImage;
-use cua_driver_core::snapshot_store::{FrameUpdate, Rows, WindowGeometry};
 
 #[cfg(test)]
 use cua_driver_core::tool::Tool;
@@ -40,6 +40,174 @@ const POST_CAPTURE_PROBE_BUDGET: std::time::Duration = std::time::Duration::from
 /// a prior tree walk (matches `ax::bindings::REMOTE_TOKEN_PROBE_DEADLINE`).
 const BACKGROUND_FACTS_REMOTE_TOKEN_CAP: std::time::Duration =
     std::time::Duration::from_millis(300);
+
+/// Hard ceiling on a single cache-miss `preflight_window_owner` lookup.
+/// Reuses the default `capture_timeout_ms` so a large caller-supplied timeout
+/// cannot stall preflight indefinitely behind WindowServer.
+const MAX_PREFLIGHT_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(cua_driver_core::tool_schema::CAPTURE_TIMEOUT_MS_DEFAULT);
+
+fn preflight_timeout_budget(
+    should_capture: bool,
+    want_tree: bool,
+    timeout_ms: u64,
+    capture_timeout_ms: u64,
+) -> std::time::Duration {
+    let raw_ms = match (should_capture, want_tree) {
+        (true, _) => capture_timeout_ms,
+        (false, true) => timeout_ms,
+        (false, false) => timeout_ms.min(capture_timeout_ms),
+    };
+    std::time::Duration::from_millis(raw_ms).min(MAX_PREFLIGHT_TIMEOUT)
+}
+
+type PreflightResult = (
+    crate::windows::WindowOwner,
+    Option<bool>,
+    Option<crate::windows::WindowDescription>,
+);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreflightError {
+    TimedOut { busy: bool },
+    Failed(String),
+}
+
+/// Single-flight gate for blocking cache-miss `preflight_window_owner` workers.
+/// Keeps at most one dedicated thread blocked inside WindowServer so stalled
+/// callers cannot pile up threads or starve Tokio's blocking pool.
+fn preflight_gate() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static GATE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    GATE.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+}
+
+async fn run_preflight_with_gate<C, L>(
+    gate: &std::sync::Arc<tokio::sync::Semaphore>,
+    budget: std::time::Duration,
+    try_cached: C,
+    live_lookup: L,
+) -> Result<(PreflightResult, bool), PreflightError>
+where
+    C: Fn() -> Option<PreflightResult>,
+    L: FnOnce() -> PreflightResult + Send + 'static,
+{
+    if let Some(hit) = try_cached() {
+        return Ok((hit, true));
+    }
+    if budget.is_zero() {
+        return Err(PreflightError::TimedOut {
+            busy: gate.available_permits() == 0,
+        });
+    }
+    let deadline = std::time::Instant::now() + budget;
+    let permit =
+        match tokio::time::timeout(budget, std::sync::Arc::clone(gate).acquire_owned()).await {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => return Err(PreflightError::Failed("preflight gate closed".into())),
+            Err(_) => return Err(PreflightError::TimedOut { busy: true }),
+        };
+    // Re-check the cache after acquiring the gate: a prior in-flight lookup
+    // for the same window may have just populated it.
+    if let Some(hit) = try_cached() {
+        return Ok((hit, true));
+    }
+    let Some(remaining) = remaining_until(deadline) else {
+        return Err(PreflightError::TimedOut { busy: true });
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if let Err(error) = std::thread::Builder::new()
+        .name("cua-window-preflight".into())
+        .spawn(move || {
+            // Reverse declaration order drops `permit` before `tx` on unwind so
+            // the next waiter sees the gate open immediately.
+            let tx = tx;
+            let permit = permit;
+            let result = live_lookup();
+            drop(permit);
+            let _ = tx.send(result);
+        })
+    {
+        return Err(PreflightError::Failed(format!(
+            "could not spawn preflight worker: {error}"
+        )));
+    }
+    match tokio::time::timeout(remaining, rx).await {
+        Ok(Ok(result)) => Ok((result, false)),
+        Ok(Err(_)) => Err(PreflightError::Failed(
+            "preflight worker exited without a result".into(),
+        )),
+        Err(_) => Err(PreflightError::TimedOut { busy: false }),
+    }
+}
+
+async fn preflight_window_owner_bounded(
+    pid: i32,
+    window_id: u32,
+    budget: std::time::Duration,
+) -> Result<(PreflightResult, bool), PreflightError> {
+    run_preflight_with_gate(
+        preflight_gate(),
+        budget,
+        move || crate::windows::try_cached_preflight_window_owner(pid, window_id),
+        move || crate::windows::preflight_window_owner_live(pid, window_id),
+    )
+    .await
+}
+
+async fn preflight_window_owner_live_bounded(
+    pid: i32,
+    window_id: u32,
+    budget: std::time::Duration,
+) -> Result<PreflightResult, PreflightError> {
+    run_preflight_with_gate(
+        preflight_gate(),
+        budget,
+        || None,
+        move || crate::windows::preflight_window_owner_live(pid, window_id),
+    )
+    .await
+    .map(|(result, _)| result)
+}
+
+fn preflight_timeout_error(
+    pid: i32,
+    window_id: u32,
+    budget: std::time::Duration,
+    preflight_ms: u64,
+    busy: bool,
+) -> ToolResult {
+    let budget_ms = budget.as_millis().min(u128::from(u64::MAX)) as u64;
+    let reason = if busy {
+        format!(
+            "WindowServer was still busy with an earlier window ownership lookup after \
+             {budget_ms} ms"
+        )
+    } else {
+        format!(
+            "window ownership preflight for window_id {window_id} timed out waiting for \
+             WindowServer after {budget_ms} ms"
+        )
+    };
+    let suggestion = "WindowServer is temporarily busy; retry get_window_state shortly or \
+                      call list_windows once it responds.";
+    ToolResult::error(format!("{reason}. {suggestion}")).with_structured(serde_json::json!({
+        "code": "windowserver_busy",
+        "reason": "preflight_timed_out",
+        "preflight_timed_out": true,
+        "retryable": true,
+        "pid": pid,
+        "window_id": window_id,
+        "budget_ms": budget_ms,
+        "preflight_ms": preflight_ms,
+        "worker_busy": busy,
+        "suggestion": suggestion,
+        "timings_ms": {
+            "preflight": preflight_ms,
+            "total": preflight_ms,
+        },
+    }))
+}
 
 /// Outcome of a deadline-bounded blocking probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,7 +254,6 @@ struct WindowCapture {
     bytes: Vec<u8>,
     bounds: crate::windows::WindowBounds,
     scale: f64,
-    guard_read: Option<cua_driver_core::fast_path::store::ReadImage>,
 }
 
 type CaptureTaskOutput = (
@@ -169,7 +336,7 @@ fn record_screenshot_only_failure(
     session_id: Option<&str>,
     error: &super::px_frame::PxFrameError,
     capture_timed_out: bool,
-) -> cua_driver_core::snapshot_store::SnapshotUpdate {
+) -> cua_driver_core::observations::SnapshotUpdate {
     view.snapshot(
         snapshots,
         (target.0, u64::from(target.1)),
@@ -177,6 +344,93 @@ fn record_screenshot_only_failure(
         Rows::Keep,
         frame_update(None, None, Some(error), capture_timed_out),
     )
+}
+
+/// Choose which row update to pass to `Observations` for `window_scope`.
+/// `NotFound` and `OwnerPidMismatch` must already have been refused before
+/// reaching snapshot storage. `AxUnresolved` retires stale AX element tokens
+/// while the caller still passes `frame_input` through unmodified so a
+/// WindowServer-verified screenshot remains usable for pixel actions (and a
+/// failed capture records `capture_failed` instead of `no_screenshot`).
+fn scoped_snapshot_rows(
+    window_scope: Option<&crate::ax::WindowScope>,
+    prepared_snapshot: Option<crate::ax::snapshot::AxSnapshot>,
+) -> Rows<crate::ax::snapshot::AxSnapshot> {
+    debug_assert!(matches!(
+        window_scope,
+        None | Some(crate::ax::WindowScope::Matched | crate::ax::WindowScope::AxUnresolved { .. })
+    ));
+    if window_scope.is_none_or(crate::ax::WindowScope::is_matched) {
+        prepared_snapshot.into()
+    } else {
+        Rows::Retire
+    }
+}
+
+fn ax_walk_backstop_error_message(
+    pid: i32,
+    timeout_ms: u64,
+    backstop: std::time::Duration,
+) -> String {
+    format!(
+        "AX tree walk for pid={pid} did not return within {} s: an \
+         accessibility call stopped answering past the {timeout_ms} ms \
+         timeout_ms budget. Retry, or act by pixel (x,y) off a \
+         screenshot-only get_window_state (include_accessibility_tree:false).",
+        backstop.as_secs()
+    )
+}
+
+/// Handle expiry of the outer AX tree-walk backstop. When a screenshot was
+/// requested (`should_capture`), synthesize an empty `AppUnresponsive` /
+/// `AxUnresolved` result and carry the error message forward so a valid
+/// prefetched screenshot degrades cleanly instead of being discarded.
+fn backstop_timeout_fallback(
+    pid: i32,
+    timeout_ms: u64,
+    backstop: std::time::Duration,
+    should_capture: bool,
+) -> Result<(crate::ax::tree::TreeWalkResult, String), ToolResult> {
+    let message = ax_walk_backstop_error_message(pid, timeout_ms, backstop);
+    if !should_capture {
+        return Err(ToolResult::error(message));
+    }
+    let outcome = cua_driver_core::walk_budget::WalkOutcome {
+        timeout_ms,
+        stop: Some(cua_driver_core::walk_budget::WalkStop::AppUnresponsive),
+        nodes_visited: 0,
+        nodes_pending: 0,
+        elapsed_ms: backstop.as_millis().min(u128::from(u64::MAX)) as u64,
+    };
+    let scope = Some(crate::ax::WindowScope::AxUnresolved {
+        ax_window_count: 0,
+        ax_windows_error: Some(crate::ax::bindings::kAXErrorCannotComplete),
+    });
+    Ok((
+        crate::ax::tree::TreeWalkResult::empty(outcome, scope, 0),
+        message,
+    ))
+}
+
+fn finish_backstop_without_screenshot(
+    view: &cua_driver_core::os_backend::WindowView,
+    snapshots: &crate::ax::snapshot::Snapshots,
+    target: (i32, u32),
+    session_id: Option<&str>,
+    screenshot_frame_error: Option<&super::px_frame::PxFrameError>,
+    capture_timed_out: bool,
+    message: String,
+) -> ToolResult {
+    if let Some(error) = screenshot_frame_error {
+        view.snapshot(
+            snapshots,
+            (target.0, u64::from(target.1)),
+            session_id,
+            Rows::Retire,
+            frame_update(None, None, Some(error), capture_timed_out),
+        );
+    }
+    ToolResult::error(message)
 }
 
 fn apply_screenshot_frame_error(
@@ -1077,9 +1331,15 @@ impl LiveBackgroundFactsSource {
         if !cap_ax_timeout(app, self.deadline) {
             return false;
         }
-        unsafe { crate::ax::enablement::ensure_chromium_ax_enabled(self.pid, **app) };
+        let stop = unsafe {
+            crate::ax::enablement::ensure_chromium_ax_enabled_within(
+                self.pid,
+                **app,
+                Some(self.deadline),
+            )
+        };
         self.chromium_ax_ensured = true;
-        remaining_until(self.deadline).is_some()
+        stop.is_none() && remaining_until(self.deadline).is_some()
     }
 }
 
@@ -1337,7 +1597,6 @@ impl super::backend::Native {
             capture_timeout_ms,
             screenshot_out_file,
             should_capture,
-            optional_capture,
             max_image_dimension,
             encoding,
             defaults: walk_defaults,
@@ -1368,23 +1627,43 @@ impl super::backend::Native {
         // `com.apple.appkit.xpc.openAndSavePanelService`, so the owner-mismatch
         // shape is routine, and the caller must be told the real owner pid.
         let preflight_started = std::time::Instant::now();
-        let (owner, on_current_space, preflight_description) =
-            match tokio::task::spawn_blocking(move || {
-                crate::windows::preflight_window_owner(pid, window_id)
-            })
-            .await
-            {
+        let preflight_budget =
+            preflight_timeout_budget(should_capture, want_tree, timeout_ms, capture_timeout_ms);
+        let ((owner, on_current_space, preflight_description), preflight_from_cache) =
+            match preflight_window_owner_bounded(pid, window_id, preflight_budget).await {
                 Ok(preflight) => preflight,
-                Err(e) => {
+                Err(PreflightError::TimedOut { busy }) => {
+                    let preflight_ms = elapsed_ms(preflight_started);
+                    tracing::warn!(
+                        pid,
+                        window_id,
+                        budget_ms = preflight_budget.as_millis() as u64,
+                        preflight_ms,
+                        worker_busy = busy,
+                        "get_window_state preflight timed out"
+                    );
+                    return preflight_timeout_error(
+                        pid,
+                        window_id,
+                        preflight_budget,
+                        preflight_ms,
+                        busy,
+                    );
+                }
+                Err(PreflightError::Failed(e)) => {
                     return ToolResult::error(format!(
                         "window ownership lookup for window_id {window_id} failed: {e}"
                     ))
                 }
             };
         if let Some(scope) = crate::ax::window_scope::scope_from_owner(&owner) {
+            crate::windows::invalidate_window_description(window_id);
             if let Some(refusal) = window_scope_refusal(pid, window_id, &scope) {
                 return refusal;
             }
+        }
+        if let Some(ref desc) = preflight_description {
+            crate::events::adopt_observed_window(desc);
         }
         let off_space = on_current_space == Some(false);
         let preflight_ms = elapsed_ms(preflight_started);
@@ -1396,20 +1675,6 @@ impl super::backend::Native {
                 .effective_max_image_dimension(session_id.as_deref(), &cfg)
         };
         let max_dim = max_image_dimension.unwrap_or(effective_max_dim);
-        let capture_max_dim = if crate::fast_path_guard::needs_native_image() {
-            0
-        } else {
-            max_dim
-        };
-        // Fast path `on`: re-reads skip the screenshot unless asked for one.
-        let should_capture = should_capture
-            && !(optional_capture
-                && cua_driver_core::fast_path::wire::skip_reread_screenshot(
-                    &self.state.guard_store,
-                    session_id.as_deref(),
-                    pid,
-                    u64::from(window_id),
-                ));
         // Start the screenshot grab before the tree walk so the two overlap:
         // ScreenCaptureKit and the accessibility walk use independent system
         // services, and the read otherwise pays for them one after the other.
@@ -1426,11 +1691,12 @@ impl super::backend::Native {
                     deadline,
                     off_space,
                     preflight_for_capture,
-                    capture_max_dim,
+                    max_dim,
                 )
             })
         });
         let ax_started = std::time::Instant::now();
+        let mut backstop_error: Option<String> = None;
         let (tree_result, prepared_snapshot) = if want_tree {
             let q = view.key.query.clone();
             // A search, a driver-internal check and a full read look at every
@@ -1462,13 +1728,13 @@ impl super::backend::Native {
                 Ok(Ok((tree, payload))) => (Some(tree), Some(payload)),
                 Ok(Err(e)) => return ToolResult::error(format!("AX tree walk failed: {e}")),
                 Err(_elapsed) => {
-                    return ToolResult::error(format!(
-                        "AX tree walk for pid={pid} did not return within {} s: an \
-                         accessibility call stopped answering past the {timeout_ms} ms \
-                         timeout_ms budget. Retry, or act by pixel (x,y) off a \
-                         screenshot-only get_window_state (include_accessibility_tree:false).",
-                        backstop.as_secs()
-                    ));
+                    match backstop_timeout_fallback(pid, timeout_ms, backstop, should_capture) {
+                        Ok((tree, message)) => {
+                            backstop_error = Some(message);
+                            (Some(tree), None)
+                        }
+                        Err(error) => return error,
+                    }
                 }
             }
         } else {
@@ -1481,9 +1747,51 @@ impl super::backend::Native {
         // The window can close, or its CGWindow can be re-parented onto another
         // process, between the pre-flight and the walk. Re-apply the same
         // refusals against what the walk actually observed.
-        let window_scope = tree_result.as_ref().and_then(|r| r.window_scope.clone());
+        let mut window_scope = tree_result.as_ref().and_then(|r| r.window_scope.clone());
+        if preflight_from_cache
+            && matches!(
+                window_scope,
+                Some(crate::ax::WindowScope::AxUnresolved { .. })
+            )
+        {
+            // A cached preflight hit was not corroborated by the AX walk (the
+            // window may have closed or changed owner since it was cached).
+            // Evict the entry and confirm live ownership before accepting an
+            // unresolved scope.
+            crate::windows::invalidate_window_description(window_id);
+            let verify_started = std::time::Instant::now();
+            let verify_budget = preflight_budget
+                .saturating_sub(std::time::Duration::from_millis(preflight_ms))
+                .max(POST_CAPTURE_PROBE_BUDGET);
+            match preflight_window_owner_live_bounded(pid, window_id, verify_budget).await {
+                Ok((live_owner, _, _)) => {
+                    if let Some(live_scope) = crate::ax::window_scope::scope_from_owner(&live_owner)
+                    {
+                        window_scope = Some(live_scope);
+                    }
+                }
+                Err(PreflightError::TimedOut { busy }) => {
+                    let elapsed = elapsed_ms(verify_started);
+                    tracing::warn!(
+                        pid,
+                        window_id,
+                        budget_ms = verify_budget.as_millis() as u64,
+                        preflight_ms = elapsed,
+                        worker_busy = busy,
+                        "get_window_state cached-preflight ownership revalidation timed out"
+                    );
+                    return preflight_timeout_error(pid, window_id, verify_budget, elapsed, busy);
+                }
+                Err(PreflightError::Failed(e)) => {
+                    return ToolResult::error(format!(
+                        "window ownership lookup for window_id {window_id} failed: {e}"
+                    ));
+                }
+            }
+        }
         if let Some(ref scope) = window_scope {
             if let Some(refusal) = window_scope_refusal(pid, window_id, scope) {
+                crate::windows::invalidate_window_description(window_id);
                 return refusal;
             }
         }
@@ -1574,8 +1882,42 @@ impl super::backend::Native {
                 lookup_elapsed_ms,
             );
             live_lookup = Some(described);
+            if preflight_from_cache {
+                if let Some(BoundedRead::Resolved(live_info)) = live_lookup.as_ref() {
+                    match live_info {
+                        Some(info) if info.pid != pid => {
+                            crate::windows::invalidate_window_description(window_id);
+                            let scope = crate::ax::WindowScope::OwnerPidMismatch {
+                                owner_pid: info.pid,
+                                owner_app_name: info.app_name.clone(),
+                            };
+                            if let Some(refusal) = window_scope_refusal(pid, window_id, &scope) {
+                                return refusal;
+                            }
+                        }
+                        None if !want_tree => {
+                            crate::windows::invalidate_window_description(window_id);
+                            if let Some(refusal) = window_scope_refusal(
+                                pid,
+                                window_id,
+                                &crate::ax::WindowScope::NotFound,
+                            ) {
+                                return refusal;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             match bounds_result {
                 Err((error, trace)) => {
+                    if matches!(
+                        error,
+                        super::px_frame::PxFrameError::FrameMismatch { .. }
+                            | super::px_frame::PxFrameError::WindowNotFound { .. }
+                    ) {
+                        crate::windows::invalidate_window_description(window_id);
+                    }
                     capture_trace = trace;
                     tracing::warn!(
                         "Screenshot frame could not be verified for window {window_id}: {error:?}"
@@ -1609,7 +1951,7 @@ impl super::backend::Native {
                                         deadline,
                                         off_space,
                                         capture_preflight,
-                                        capture_max_dim,
+                                        max_dim,
                                     )
                                 },
                             );
@@ -1617,10 +1959,6 @@ impl super::backend::Native {
                                 Ok(frame) => frame,
                                 Err(err) => return (Err(err), trace, 0),
                             };
-                            // Published after the join, while this call still holds its
-                            // session, so a cancelled read cannot outlive session_end.
-                            let guard_read =
-                                crate::fast_path_guard::read_image(pid, window_id, &raw, &bounds);
                             // Encode once from the raw pixels, resizing first unless
                             // ScreenCaptureKit already scaled them to this cap.
                             let encode_started = std::time::Instant::now();
@@ -1663,7 +2001,6 @@ impl super::backend::Native {
                                     bytes: png,
                                     bounds,
                                     scale,
-                                    guard_read,
                                 }),
                                 trace,
                                 encode_elapsed,
@@ -1672,20 +2009,22 @@ impl super::backend::Native {
                     )
                     .await;
                     match unwrap_capture_task(window_id, res) {
-                        (Ok(mut shot), trace, encoded_ms) => {
+                        (Ok(shot), trace, encoded_ms) => {
                             capture_trace = trace;
                             encode_ms = encoded_ms;
-                            if let Some(read) = shot.guard_read.take() {
-                                self.state
-                                    .guard_store
-                                    .put_image(session_id.as_deref(), pid, read);
-                            }
                             if !observation_only {
                                 screenshot_resize_scale = Some(shot.image.capture_scale());
                             }
                             Some(shot)
                         }
                         (Err(e), trace, encoded_ms) => {
+                            if matches!(
+                                e,
+                                super::px_frame::PxFrameError::FrameMismatch { .. }
+                                    | super::px_frame::PxFrameError::WindowNotFound { .. }
+                            ) {
+                                crate::windows::invalidate_window_description(window_id);
+                            }
                             capture_trace = trace;
                             encode_ms = encoded_ms;
                             tracing::warn!(
@@ -1700,6 +2039,19 @@ impl super::backend::Native {
         } else {
             None
         };
+        if screenshot.is_none() {
+            if let Some(message) = backstop_error {
+                return finish_backstop_without_screenshot(
+                    &view,
+                    &self.state.snapshots,
+                    (pid, window_id),
+                    session_id.as_deref(),
+                    screenshot_frame_error.as_ref(),
+                    capture_trace.timed_out,
+                    message,
+                );
+            }
+        }
         let post_capture_deadline = post_capture_deadline
             .unwrap_or_else(|| std::time::Instant::now() + POST_CAPTURE_PROBE_BUDGET);
 
@@ -1806,6 +2158,32 @@ impl super::backend::Native {
             BoundedRead::Resolved(info) => info.as_ref(),
             BoundedRead::TimedOut => None,
         };
+        if let Some(live_info) = live {
+            if live_info.pid != pid {
+                crate::windows::invalidate_window_description(window_id);
+                if preflight_from_cache {
+                    let scope = crate::ax::WindowScope::OwnerPidMismatch {
+                        owner_pid: live_info.pid,
+                        owner_app_name: live_info.app_name.clone(),
+                    };
+                    if let Some(refusal) = window_scope_refusal(pid, window_id, &scope) {
+                        return refusal;
+                    }
+                }
+            } else {
+                crate::events::adopt_observed_window(live_info);
+            }
+        } else if preflight_from_cache
+            && matches!(live_lookup, BoundedRead::Resolved(None))
+            && !scope_matched
+        {
+            crate::windows::invalidate_window_description(window_id);
+            if let Some(refusal) =
+                window_scope_refusal(pid, window_id, &crate::ax::WindowScope::NotFound)
+            {
+                return refusal;
+            }
+        }
         // The size the image was validated against, or the live one when this
         // read took no image. Both use the live display's scale; omit geometry
         // (fail closed) if the display-scale lookup exceeds the post-capture
@@ -1848,13 +2226,11 @@ impl super::backend::Native {
             capture_trace.timed_out,
         );
         // A screenshot-only read adds an image but no new element rows, so it
-        // refreshes the frame and keeps the current tokens valid. A walk that
-        // could not find this window vouches for neither rows nor a new image.
-        let (rows, frame_input) = match (scope_matched, should_capture) {
-            (true, _) => (prepared_snapshot.into(), frame_input),
-            (false, false) => (Rows::Retire, frame_input),
-            (false, true) => (Rows::Retire, FrameUpdate::Omitted { geometry: None }),
-        };
+        // refreshes the frame and keeps the current tokens valid. An unresolved
+        // AX scope retires stale AX element tokens, while `frame_input` passes
+        // through unmodified so a WindowServer-verified screenshot remains
+        // usable for pixel actions (and failed captures record `capture_failed`).
+        let rows = scoped_snapshot_rows(window_scope.as_ref(), prepared_snapshot);
         let update = view.snapshot(
             &self.state.snapshots,
             (pid, u64::from(window_id)),
@@ -1863,26 +2239,6 @@ impl super::backend::Native {
             frame_input,
         );
         let snapshot_id = update.id;
-        if let (Some(sid), Some(tree)) = (snapshot_id, tree_result.as_ref()) {
-            if !observation_only {
-                crate::fast_path_guard::record_snapshot(
-                    &self.state.guard_store,
-                    session_id.as_deref(),
-                    pid,
-                    u64::from(window_id),
-                    sid,
-                    &tree.nodes,
-                );
-                if let (None, Some(live)) = (&screenshot, live) {
-                    crate::fast_path_guard::record_window(
-                        &self.state.guard_store,
-                        session_id.as_deref(),
-                        pid,
-                        live,
-                    );
-                }
-            }
-        }
         // The capture registry holds PNG captures only; a JPEG read mints none.
         let capture_id = match (snapshot_id, screenshot.as_mut().filter(|_| !jpeg)) {
             (Some(_), Some(shot)) => {
@@ -2262,8 +2618,8 @@ impl super::backend::Native {
 
         let focus_probe = || focused_element_description(pid, tree_result.as_ref());
         view.finish(
-            i64::from(pid),
-            u64::from(window_id),
+            &self.state.snapshots,
+            (pid, u64::from(window_id)),
             content,
             structured,
             Some(&focus_probe),
@@ -3214,7 +3570,9 @@ mod tests {
             total: 5005,
         };
         publish_capture_timings(&mut structured, &timings, None, true, true);
-        window_state_view::apply(&opts, &ctx, &mut content, &mut structured);
+        let store =
+            cua_driver_core::observations::Observations::<crate::ax::snapshot::AxSnapshot>::new();
+        window_state_view::apply(&store, &opts, &ctx, &mut content, &mut structured);
 
         assert!(structured.get("_note").is_none());
         assert_eq!(structured["capture_timed_out"], true);
@@ -3362,7 +3720,7 @@ mod tests {
                 timed_out,
             );
 
-            let result = view.finish(42, 7, content, structured, None, None);
+            let result = view.finish(&state.snapshots, (42, 7), content, structured, None, None);
             assert_ne!(result.is_error, Some(true));
             let body = result.structured_content.expect("structured content");
             assert_eq!(body["screenshot_frame_valid"], false);
@@ -4527,6 +4885,246 @@ mod tests {
             entries[0]
         );
     }
+
+    fn default_test_view() -> cua_driver_core::os_backend::WindowView {
+        use cua_driver_core::{
+            os_backend::WindowView,
+            window_state_view::{ViewKey, ViewOptions},
+        };
+        WindowView {
+            options: ViewOptions::from_args(&json!({})).expect("default view options"),
+            key: ViewKey {
+                query: None,
+                max_elements: 250,
+                max_depth: Some(25),
+            },
+            observation_only: false,
+            display_only: false,
+        }
+    }
+
+    #[test]
+    fn unresolved_ax_scope_with_verified_screenshot_records_captured_frame_and_retires_rows() {
+        use crate::ax::snapshot::AxSnapshot;
+        use crate::ax::WindowScope;
+        use cua_driver_core::element_token::token_for;
+
+        let state = ToolState::new(false, false, None);
+        let nodes = vec![node(Some(0), "AXButton", Some("OK"), 0, None, None, vec![])];
+        let (prior_sid, _) = state
+            .snapshots
+            .publish_for_session(42, 7, AxSnapshot::from_nodes(&nodes), Some("s1"), Some(2.0))
+            .expect("seed prior snapshot");
+
+        let scope = WindowScope::AxUnresolved {
+            ax_window_count: 1,
+            ax_windows_error: None,
+        };
+        let frame_input = frame_update(Some(1.0), GEOMETRY, None, false);
+        let rows = scoped_snapshot_rows(Some(&scope), Some(AxSnapshot::from_nodes(&[])));
+        let update =
+            default_test_view().snapshot(&state.snapshots, (42, 7), Some("s1"), rows, frame_input);
+
+        assert_eq!(
+            update.id, None,
+            "unresolved AX scope must not mint a new snapshot id"
+        );
+        assert_eq!(update.invalidated, vec![prior_sid]);
+
+        let token_err = state
+            .snapshots
+            .resolve(
+                42,
+                &json!({ "element_token": token_for(prior_sid, 0), "_session_id": "s1" }),
+            )
+            .expect_err("prior AX token must be retired");
+        let token_body = token_err
+            .structured_content
+            .expect("token error structured");
+        assert_eq!(token_body["refusal"]["code"], "stale_element_token");
+
+        let ctx = state
+            .snapshots
+            .screenshot_context(42, Some(7), Some("s1"))
+            .expect("verified screenshot must remain recorded for pixel actions");
+        assert_eq!(ctx.scale, 1.0);
+    }
+
+    #[test]
+    fn unresolved_ax_scope_with_failed_screenshot_records_capture_failed() {
+        use super::super::px_frame::PxFrameError;
+        use crate::ax::snapshot::AxSnapshot;
+        use crate::ax::WindowScope;
+
+        let state = ToolState::new(false, false, None);
+        state
+            .snapshots
+            .publish_for_session(42, 7, AxSnapshot::from_nodes(&[]), Some("s1"), Some(2.0))
+            .expect("seed prior snapshot");
+
+        let scope = WindowScope::AxUnresolved {
+            ax_window_count: 0,
+            ax_windows_error: Some(crate::ax::bindings::kAXErrorCannotComplete),
+        };
+        let err = PxFrameError::CaptureUnavailable {
+            window_id: 7,
+            reason: "capture timed out".into(),
+        };
+        let frame_input = frame_update(None, None, Some(&err), true);
+        let rows = scoped_snapshot_rows(Some(&scope), None);
+        let update =
+            default_test_view().snapshot(&state.snapshots, (42, 7), Some("s1"), rows, frame_input);
+        assert_eq!(update.id, None);
+
+        let refusal = state
+            .snapshots
+            .screenshot_context(42, Some(7), Some("s1"))
+            .expect_err("failed capture must refuse pixel actions");
+        let body = refusal.structured_content.expect("refusal structured");
+        assert_eq!(body["code"], "screenshot_context_missing");
+        assert_eq!(body["reason"], "capture_failed");
+        assert_eq!(body["capture_error_code"], "px_capture_unavailable");
+        assert_eq!(body["capture_timed_out"], true);
+    }
+
+    #[test]
+    fn not_found_and_foreign_pid_still_refuse_before_snapshot_write() {
+        use crate::ax::snapshot::AxSnapshot;
+        use crate::ax::WindowScope;
+
+        let state = ToolState::new(false, false, None);
+        let (sid, _) = state
+            .snapshots
+            .publish_for_session(42, 7, AxSnapshot::from_nodes(&[]), Some("s1"), Some(2.0))
+            .expect("seed prior snapshot");
+        let prior_ctx = state
+            .snapshots
+            .screenshot_context(42, Some(7), Some("s1"))
+            .expect("prior screenshot context");
+
+        for (scope, expected_code) in [
+            (WindowScope::NotFound, "window_id_not_found"),
+            (
+                WindowScope::OwnerPidMismatch {
+                    owner_pid: 99,
+                    owner_app_name: "OtherApp".into(),
+                },
+                "window_owner_pid_mismatch",
+            ),
+        ] {
+            let refusal = window_scope_refusal(42, 7, &scope)
+                .expect("NotFound and OwnerPidMismatch must refuse before snapshot write");
+            let body = refusal.structured_content.expect("refusal structured");
+            assert_eq!(body["code"], expected_code);
+            let after_ctx = state
+                .snapshots
+                .screenshot_context(42, Some(7), Some("s1"))
+                .expect("prior snapshot must remain untouched on refusal");
+            assert_eq!(after_ctx, prior_ctx);
+            assert!(sid > 0);
+        }
+    }
+
+    #[test]
+    fn backstop_timeout_preserves_prefetched_screenshot_as_degraded_snapshot() {
+        use crate::ax::WindowScope;
+        use cua_driver_core::image_utils::ScreenshotEncoding;
+        use cua_driver_core::os_backend::WindowImage;
+        use cua_driver_core::walk_budget::WalkStop;
+
+        let backstop = std::time::Duration::from_secs(7);
+
+        // When no screenshot was requested, hitting the backstop returns an error.
+        let err = backstop_timeout_fallback(42, 1_000, backstop, false)
+            .err()
+            .expect("should_capture=false must error on backstop timeout");
+        assert_eq!(err.is_error, Some(true));
+
+        // When a screenshot was requested and succeeded, backstop produces an
+        // AppUnresponsive + AxUnresolved degraded snapshot with a recorded frame.
+        let (tree, message) = backstop_timeout_fallback(42, 1_000, backstop, true)
+            .expect("should_capture=true must yield degraded fallback");
+        assert!(message.contains("did not return within 7 s"), "{message}");
+        assert!(!message.contains("  "), "{message}");
+        assert_eq!(tree.walk.stop, Some(WalkStop::AppUnresponsive));
+        assert_eq!(
+            tree.window_scope,
+            Some(WindowScope::AxUnresolved {
+                ax_window_count: 0,
+                ax_windows_error: Some(crate::ax::bindings::kAXErrorCannotComplete),
+            })
+        );
+
+        let degradation = degradation_for(true, 0, tree.window_scope.as_ref(), tree.walk.stop);
+        assert_eq!(degradation, Degradation::AppUnresponsive);
+
+        let state = ToolState::new(false, false, None);
+        let view = default_test_view();
+        let rows = scoped_snapshot_rows(tree.window_scope.as_ref(), None);
+        let update = view.snapshot(
+            &state.snapshots,
+            (42, 7),
+            Some("s1"),
+            rows,
+            frame_update(Some(2.0), GEOMETRY, None, false),
+        );
+        assert_eq!(update.id, None);
+        assert_eq!(
+            state
+                .snapshots
+                .screenshot_context(42, Some(7), Some("s1"))
+                .expect("degraded backstop snapshot must retain valid screenshot context")
+                .scale,
+            2.0
+        );
+
+        let image = WindowImage::encode(
+            &[0x89, b'P', b'N', b'G'],
+            (800, 600),
+            (1600, 1200),
+            ScreenshotEncoding::Png,
+            None,
+        )
+        .expect("encode image");
+        let mut structured = json!({
+            "window_id": 7,
+            "pid": 42,
+            "degraded": true,
+            "degraded_reason": crate::ax::responsiveness::unresponsive_reason(42),
+        });
+        image.publish(&mut structured, &view, true, None);
+        assert_eq!(structured["degraded"], true);
+        assert_eq!(structured["screenshot_frame_valid"], true);
+        assert!(structured["degraded_reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("app_unresponsive:"));
+
+        // When the prefetched capture also failed, return the backstop error
+        // while retiring rows and recording `capture_failed`.
+        let cap_err = super::super::px_frame::PxFrameError::CaptureUnavailable {
+            window_id: 7,
+            reason: "capture timed out".into(),
+        };
+        let failed = finish_backstop_without_screenshot(
+            &view,
+            &state.snapshots,
+            (42, 7),
+            Some("s1"),
+            Some(&cap_err),
+            true,
+            message.clone(),
+        );
+        assert_eq!(failed.is_error, Some(true));
+        let refusal = state
+            .snapshots
+            .screenshot_context(42, Some(7), Some("s1"))
+            .expect_err("failed capture after backstop must retire prior frame");
+        assert_eq!(
+            refusal.structured_content.expect("structured")["reason"],
+            "capture_failed"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -5626,5 +6224,221 @@ mod post_capture_facts_tests {
         let mut tiny = desc(1, PID, 0, true);
         tiny.bounds.width = 1.9;
         assert!(!is_visible_layer0_window(&tiny, PID));
+    }
+
+    #[test]
+    fn preflight_timeout_budget_tracks_call_budget_and_caps_at_default_capture_timeout() {
+        assert_eq!(
+            preflight_timeout_budget(true, true, 1_000, 5_000),
+            std::time::Duration::from_millis(5_000)
+        );
+        assert_eq!(
+            preflight_timeout_budget(true, true, 1_000, 1_500),
+            std::time::Duration::from_millis(1_500)
+        );
+        assert_eq!(
+            preflight_timeout_budget(true, false, 1_000, 30_000),
+            MAX_PREFLIGHT_TIMEOUT
+        );
+        assert_eq!(
+            preflight_timeout_budget(false, true, 1_000, 5_000),
+            std::time::Duration::from_millis(1_000)
+        );
+        assert_eq!(
+            preflight_timeout_budget(false, true, 120_000, 5_000),
+            MAX_PREFLIGHT_TIMEOUT
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_with_gate_returns_cached_hit_without_acquiring_or_calling_live() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let _held = gate.clone().acquire_owned().await.unwrap();
+        let expected = desc(WID, PID, 0, true);
+        let expected_clone = expected.clone();
+        let (result, from_cache) = run_preflight_with_gate(
+            &gate,
+            std::time::Duration::from_millis(50),
+            move || {
+                Some((
+                    crate::windows::WindowOwner::SamePid,
+                    Some(true),
+                    Some(expected_clone.clone()),
+                ))
+            },
+            || panic!("cached preflight hit must not invoke live lookup"),
+        )
+        .await
+        .expect("cached hit");
+        assert!(from_cache);
+        assert_eq!(
+            result,
+            (
+                crate::windows::WindowOwner::SamePid,
+                Some(true),
+                Some(expected)
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_with_gate_bounds_stalled_miss_and_prevents_thread_pileup() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let s1 = Arc::clone(&spawns);
+        let started = std::time::Instant::now();
+        let first = run_preflight_with_gate(
+            &gate,
+            std::time::Duration::from_millis(50),
+            || None,
+            move || {
+                s1.fetch_add(1, Ordering::AcqRel);
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(2));
+                (crate::windows::WindowOwner::Unknown, None, None)
+            },
+        )
+        .await;
+        assert_eq!(first, Err(PreflightError::TimedOut { busy: false }));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+
+        // Concurrent caller while the single worker is stalled times out as busy
+        // without spawning a second thread.
+        let s2 = Arc::clone(&spawns);
+        let second_started = std::time::Instant::now();
+        let second = run_preflight_with_gate(
+            &gate,
+            std::time::Duration::from_millis(40),
+            || None,
+            move || {
+                s2.fetch_add(1, Ordering::AcqRel);
+                (crate::windows::WindowOwner::Unknown, None, None)
+            },
+        )
+        .await;
+        assert_eq!(second, Err(PreflightError::TimedOut { busy: true }));
+        assert!(second_started.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(spawns.load(Ordering::Acquire), 1);
+
+        let err = preflight_timeout_error(PID, WID, std::time::Duration::from_millis(40), 40, true);
+        assert_eq!(err.is_error, Some(true));
+        let structured = err.structured_content.expect("structured timeout payload");
+        assert_eq!(structured["code"], "windowserver_busy");
+        assert_eq!(structured["reason"], "preflight_timed_out");
+        assert_eq!(structured["preflight_timed_out"], true);
+        assert_eq!(structured["retryable"], true);
+        assert_eq!(structured["worker_busy"], true);
+        assert_eq!(structured["budget_ms"], 40);
+
+        // Once the stalled worker exits, the gate opens for subsequent lookups.
+        let _ = release_tx.send(());
+        let recovered = run_preflight_with_gate(
+            &gate,
+            std::time::Duration::from_secs(2),
+            || None,
+            || (crate::windows::WindowOwner::SamePid, Some(true), None),
+        )
+        .await
+        .expect("gate recovered after worker exit");
+        assert!(!recovered.1);
+    }
+
+    #[tokio::test]
+    async fn preflight_with_gate_coalesces_waiter_onto_cache_populated_by_inflight_worker() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Mutex,
+        };
+
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let cached: Arc<Mutex<Option<PreflightResult>>> = Arc::new(Mutex::new(None));
+        let live_calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let result = (
+            crate::windows::WindowOwner::SamePid,
+            Some(true),
+            Some(desc(WID, PID, 0, true)),
+        );
+
+        let g1 = Arc::clone(&gate);
+        let c1 = Arc::clone(&cached);
+        let c1_write = Arc::clone(&cached);
+        let l1 = Arc::clone(&live_calls);
+        let r1 = result.clone();
+        let t1 = tokio::spawn(async move {
+            run_preflight_with_gate(
+                &g1,
+                std::time::Duration::from_secs(2),
+                move || c1.lock().unwrap().clone(),
+                move || {
+                    l1.fetch_add(1, Ordering::AcqRel);
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(std::time::Duration::from_secs(2));
+                    *c1_write.lock().unwrap() = Some(r1.clone());
+                    r1
+                },
+            )
+            .await
+        });
+        entered_rx.await.unwrap();
+
+        let g2 = Arc::clone(&gate);
+        let c2 = Arc::clone(&cached);
+        let l2 = Arc::clone(&live_calls);
+        let t2 = tokio::spawn(async move {
+            run_preflight_with_gate(
+                &g2,
+                std::time::Duration::from_secs(2),
+                move || c2.lock().unwrap().clone(),
+                move || {
+                    l2.fetch_add(1, Ordering::AcqRel);
+                    panic!("second caller must reuse cache populated by first worker");
+                },
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        let _ = release_tx.send(());
+
+        let (out1, hit1) = t1.await.unwrap().unwrap();
+        let (out2, hit2) = t2.await.unwrap().unwrap();
+        assert!(!hit1);
+        assert!(hit2);
+        assert_eq!(out1, result);
+        assert_eq!(out2, result);
+        assert_eq!(live_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn preflight_timeout_error_has_no_double_spaces() {
+        for busy in [true, false] {
+            let err =
+                preflight_timeout_error(PID, WID, std::time::Duration::from_millis(125), 125, busy);
+            let msg = err
+                .content
+                .iter()
+                .find_map(|part| match part {
+                    Content::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .expect("timeout error text");
+            assert!(!msg.contains("  "), "busy={busy} msg={msg:?}");
+            assert!(!msg.contains('\n'), "busy={busy} msg={msg:?}");
+            let structured = err.structured_content.expect("structured payload");
+            let suggestion = structured["suggestion"].as_str().expect("suggestion");
+            assert!(
+                !suggestion.contains("  "),
+                "busy={busy} suggestion={suggestion:?}"
+            );
+        }
     }
 }

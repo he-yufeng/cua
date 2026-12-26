@@ -542,7 +542,8 @@ pub(crate) fn exact_window_ownership_result(
     match owner_pid {
         Some(owner_pid) if owner_pid == pid => Ok(()),
         Some(owner_pid) => Err(ToolResult::error(format!(
-            "window_id {window_id} belongs to pid {owner_pid}, not pid {pid}."
+            "window_id {window_id} belongs to pid {owner_pid}, not pid {pid}; call list_windows for a \
+             current pid and window_id."
         ))
         .with_structured(json!({
             "code": "window_target_mismatch",
@@ -552,7 +553,8 @@ pub(crate) fn exact_window_ownership_result(
             "owner_pid": owner_pid,
         }))),
         None => Err(ToolResult::error(format!(
-            "window_id {window_id} is closed, stale, or invalid."
+            "window_id {window_id} is closed, stale, or invalid; call list_windows for a current pid \
+             and window_id."
         ))
         .with_structured(json!({
             "code": "window_target_not_found",
@@ -599,6 +601,14 @@ impl Tool for ExactPidWindowTargetGuard {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        self.invoke_recorded(args, None).await
+    }
+
+    async fn invoke_recorded(
+        &self,
+        args: Value,
+        click: Option<Arc<cua_driver_core::recording::DispatchClick>>,
+    ) -> ToolResult {
         if args.get("scope").and_then(Value::as_str) != Some("desktop") {
             if let (Some(pid), Some(window_id)) = (
                 args.get("pid").and_then(Value::as_u64),
@@ -623,7 +633,7 @@ impl Tool for ExactPidWindowTargetGuard {
                 }
             }
         }
-        self.inner.invoke(args).await
+        self.inner.invoke_recorded(args, click).await
     }
 }
 
@@ -945,7 +955,7 @@ where
 // The standalone screenshot tools were removed in PR #1692.
 // `get_window_state` is the canonical window-capture path and
 // `get_desktop_state` handles full-display capture. The underlying functions
-// (`crate::capture::screenshot_window_bytes_with_occlusion`,
+// (`crate::capture::screenshot_window_image_with_occlusion`,
 // `screenshot_display_bytes`, etc.) and the WGC backend
 // (`crate::wgc::screenshot_window_via_wgc`) are still in use by
 // `GetWindowStateTool` — that's where the actual screenshot machinery
@@ -1096,10 +1106,7 @@ pub(crate) fn build_registry_with_provider_and_overlay(
     crate::pin_mta_or_warn();
     let mut r = ToolRegistry::new_with_protected_consent_provider(provider);
     let state = ToolState::new_with_overlay(Some(r.capture_service()), cursor_overlay_enabled);
-    {
-        let state = state.clone();
-        r.set_token_window_resolver(Arc::new(move |args| state.snapshots.window_for_token(args)));
-    }
+    r.set_observations(state.snapshots.clone());
     r.set_window_identity_resolver(Arc::new(|pid, window_id| {
         crate::win32::hosted_app_pid(u32::try_from(pid).ok()?, window_id).map(i64::from)
     }));
@@ -1121,10 +1128,14 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         crate::overlay::remove_cursor,
         crate::overlay::revive_cursor,
     );
-    // Share the element cache with the recording-hook layer so it can
-    // resolve element_index → window-local screenshot coords for click.png.
-    cua_driver_core::snapshot_store::register_runtime_store(&state.snapshots);
-    crate::recording_hooks::install();
+    cua_driver_core::observations::register_runtime_store(&state.snapshots);
+    cua_driver_core::video::set_video_backend(|output_path| {
+        cua_driver_core::video::ffmpeg::record(
+            output_path,
+            30,
+            crate::capture::screenshot_virtual_desktop,
+        )
+    });
 
     let pid_window_candidates: PidWindowGuardParts = (
         Arc::new(pid_window_target_candidates),
@@ -1231,7 +1242,7 @@ pub(crate) fn live_uia_root_snapshot() -> crate::uia::snapshot::UiaSnapshot {
 #[cfg(test)]
 mod is_enabled_refusal_tests {
     use super::is_enabled_refusal;
-    use cua_driver_core::snapshot_store::SnapshotPayload;
+    use cua_driver_core::observations::SnapshotPayload;
 
     fn code(refusal: Option<cua_driver_core::protocol::ToolResult>) -> Option<String> {
         refusal.map(|result| {

@@ -3,11 +3,9 @@
 
 //! Real Linux tool implementations (compiled only on Linux).
 
-use cua_driver_core::desktop_state::foreground::FocusAfter;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolRegistry},
-    tool_args::ArgsExt,
     window_target::{PidOnlyWindowTargetGuard, WindowTargetCandidate, WindowTargetCandidates},
 };
 use serde_json::{json, Value};
@@ -17,6 +15,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::atspi::Snapshots;
 pub(crate) use crate::input::action::spawn_blocking_bounded;
+use crate::input::foreground::FocusAfter;
 pub(crate) use crate::wayland::AimedPoint;
 use cursor_overlay::CursorRegistry;
 
@@ -353,7 +352,7 @@ impl ToolState {
         cursor_overlay_enabled: bool,
     ) -> Arc<Self> {
         let snapshots = Arc::new(Snapshots::new());
-        cua_driver_core::snapshot_store::register_runtime_store(&snapshots);
+        cua_driver_core::observations::register_runtime_store(&snapshots);
         Arc::new(Self {
             snapshots,
             cursor_registry: Arc::new(CursorRegistry::new()),
@@ -782,14 +781,17 @@ pub(crate) fn checked_element_local_coords(
     xid_hint: Option<u64>,
 ) -> anyhow::Result<(u64, f64, f64)> {
     let (xid, lx, ly) = resolve_element_local_coords(pid, token, xid_hint)?;
-    if crate::wayland::is_wayland() {
-        return Ok((xid, lx, ly));
-    }
-    use x11rb::protocol::xproto::ConnectionExt as _;
-    use x11rb::rust_connection::RustConnection;
-    let (conn, _) = RustConnection::connect(None)?;
-    let geom = conn.get_geometry(xid as u32)?.reply()?;
-    let (w, h) = (u32::from(geom.width), u32::from(geom.height));
+    let (w, h) = if crate::wayland::is_wayland() {
+        let (_, _, w, h) = crate::wayland::window_geometry(xid)
+            .ok_or_else(|| anyhow::anyhow!("No Wayland geometry for window {xid}"))?;
+        (w, h)
+    } else {
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        use x11rb::rust_connection::RustConnection;
+        let (conn, _) = RustConnection::connect(None)?;
+        let geom = conn.get_geometry(xid as u32)?.reply()?;
+        (u32::from(geom.width), u32::from(geom.height))
+    };
     if lx < 0.0 || ly < 0.0 || lx >= f64::from(w) || ly >= f64::from(h) {
         return Err(ElementBoundsUnusable {
             idx: token.index,
@@ -1302,8 +1304,6 @@ pub(crate) fn input_error_result(e: anyhow::Error) -> ToolResult {
                 "code": code,
                 "detail": text,
                 "effect": "none",
-                // Set here so it isn't the generic hint for this code, which
-                // blames a window that could not be brought forward.
                 "hint": "This text can't be typed right now, so nothing was sent. The detail says why.",
                 "suggestion": "Use set_value on the element, or clipboard_write and then press_key ctrl+v.",
             }))
@@ -1327,14 +1327,9 @@ pub(crate) fn input_error_result(e: anyhow::Error) -> ToolResult {
 #[cfg(test)]
 #[test]
 fn a_refused_text_says_why_instead_of_blaming_a_window() {
-    let mut refused = input_error_result(
+    let refused = input_error_result(
         crate::wayland::type_text_focused(crate::input::Request::default(), "abc\u{8}")
             .unwrap_err(),
-    );
-    cua_driver_core::recovery_hint::annotate(
-        "type_text",
-        &cua_driver_core::recovery_hint::Seed::from_args(&json!({})),
-        &mut refused,
     );
     assert_eq!(
         refused.structured_content.unwrap(),
@@ -4154,32 +4149,8 @@ pub(crate) fn build_registry_with_provider_and_overlay(
 ) -> ToolRegistry {
     let mut r = ToolRegistry::new_with_protected_consent_provider(provider);
     let state = ToolState::new_with_capture_service(r.capture_service(), cursor_overlay_enabled);
-    {
-        let state = state.clone();
-        r.set_token_window_resolver(Arc::new(move |args| state.snapshots.window_for_token(args)));
-    }
-    crate::recording_hooks::install();
-    if crate::wayland::compositor::records_desktop() {
-        let recording_state = Arc::downgrade(&state);
-        r.recording
-            .set_pixel_point_fn(move |args, window_id, pid, mut x, mut y| {
-                let state = recording_state.upgrade()?;
-                if let Some(pid) = pid {
-                    let pid = u32::try_from(pid).ok()?;
-                    // Match the action's screenshot scale before mapping into the recording.
-                    if let Ok(ratio) = screenshot_scale(
-                        &state,
-                        &cua_driver_core::call::Call::parse(args),
-                        pid,
-                        args.opt_u64("window_id"),
-                    ) {
-                        x *= ratio;
-                        y *= ratio;
-                    }
-                }
-                crate::recording_hooks::desktop_pixel_recording_point(window_id, pid, x, y)
-            });
-    }
+    r.set_observations(state.snapshots.clone());
+    cua_driver_core::video::set_video_backend(crate::video::start);
     cursor_overlay::tools::bind_sessions(
         &mut r,
         state.cursor_registry.clone(),

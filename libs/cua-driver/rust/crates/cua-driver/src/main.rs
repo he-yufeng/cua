@@ -33,6 +33,7 @@ mod driver_service_http;
 mod duplicate_copies;
 mod env_vars;
 mod extension_manager;
+mod grant;
 mod live;
 mod mcp_envelope;
 mod mcp_http;
@@ -44,7 +45,6 @@ mod release_channel;
 mod release_source;
 mod responsibility;
 mod sdk_adapter;
-mod selftest;
 mod serve;
 mod skills;
 mod stop;
@@ -656,13 +656,31 @@ fn dispatch() -> i32 {
                 None => serve::run_stop_cmd(&sp),
             }
         }
+        cli::Command::Grant {
+            subcommand,
+            socket,
+            json,
+        } => {
+            let sp = socket.unwrap_or_else(serve::default_socket_path);
+            grant::run_grant_cmd(subcommand, &sp, json);
+        }
         cli::Command::Revoke {
             socket,
             session,
             all,
+            grant,
+            browsers,
+            json,
         } => {
             let sp = socket.unwrap_or_else(serve::default_socket_path);
-            serve::run_revoke_cmd(&sp, session.as_deref(), all);
+            serve::run_revoke_cmd(
+                &sp,
+                session.as_deref(),
+                all,
+                grant.as_deref(),
+                &browsers,
+                json,
+            );
         }
         cli::Command::Status { socket, pid_file } => {
             let sp = socket.unwrap_or_else(serve::default_socket_path);
@@ -705,12 +723,6 @@ fn dispatch() -> i32 {
                 version_check::maybe_announce_update();
             }
             cli::run_doctor_cmd(json, fix);
-        }
-        cli::Command::Diagnose => {
-            cli::run_diagnose_cmd();
-        }
-        cli::Command::Test { json } => {
-            return selftest::run_cmd(json);
         }
         cli::Command::Permissions { subcommand, json } => {
             cli::run_permissions_cmd(&subcommand, json);

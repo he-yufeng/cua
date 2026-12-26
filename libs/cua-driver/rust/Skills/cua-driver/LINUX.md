@@ -106,8 +106,7 @@ from the new screenshot.
 **When the active model takes no images.** Some clients drop image content
 entirely, so `get_window_state` returns an image the reader never sees.
 The loop still closes for most questions, and none of this needs a vision model:
-`verify_state` proves state and returns a real `satisfied` / `unsatisfied` /
-`unknown` verdict; an out-of-band read such as
+the tree of a fresh `get_window_state` proves state; an out-of-band read such as
 `xprop -root _NET_ACTIVE_WINDOW` proves which window holds focus; and scanning the
 written capture for colour transitions (PIL or equivalent) proves coarse layout.
 What none of them prove is that a specific small control was activated. For that
@@ -293,11 +292,11 @@ Each input rung and its stable public route:
 
 | Modality                        | `delivery_mode`           | `route`                                                              | Postcondition proof                                      |
 | ------------------------------- | ------------------------- | -------------------------------------------------------------------- | -------------------------------------------------------- |
-| Element click (`element_token`) | `background`              | `accessibility`                                                      | Use `verify_state`; invocation alone is not confirmation |
-| **element px action (x,y)**     | `background`              | `accessibility` when AT-SPI-at-point lands, otherwise `global_input` | Use `verify_state` or multimodal reading                 |
-| Pixel (px) click, escalated     | `foreground`              | `global_input`                                                       | Use `verify_state` or multimodal reading                 |
+| Element click (`element_token`) | `background`              | `accessibility`                                                      | Read the window; invocation alone is not confirmation    |
+| **element px action (x,y)**     | `background`              | `accessibility` when AT-SPI-at-point lands, otherwise `global_input` | Read the tree or the screenshot                          |
+| Pixel (px) click, escalated     | `foreground`              | `global_input`                                                       | Read the tree or the screenshot                          |
 | `type_text` into editable       | `background`              | `accessibility`                                                      | `confirmed` only with `value_readback` evidence          |
-| `type_text`, non-editable focus | `background`/`foreground` | `synthetic_events` or `global_input`                                 | Use `verify_state` or multimodal reading                 |
+| `type_text`, non-editable focus | `background`/`foreground` | `synthetic_events` or `global_input`                                 | Read the tree or the screenshot                          |
 
 **A background element px action does land on X11**: for an AX-exposing app it
 takes the focus-free AT-SPI `do_action`-at-point path (`x11_atspi`), exactly
@@ -316,8 +315,11 @@ genuine background limitation, and `foreground` is the documented escalation.)
 
 ## Wayland
 
-Set `CUA_DRIVER_RS_ENABLE_WAYLAND=1` to enable native Wayland support. It
-must be in the daemon's own environment: an export in an interactive shell
+Native Wayland support is on by default on Hyprland and Omarchy, GNOME, KDE,
+Sway, niri and the Cua compositors. Other compositors take the X11 routes
+through XWayland. Set `CUA_DRIVER_RS_ENABLE_WAYLAND=0` to take those routes
+everywhere, or `=1` to use native Wayland on any compositor. The variable must
+be in the daemon's own environment: an export in an interactive shell
 does not reach a daemon that a user service started. The driver selects a
 backend from compositor capabilities:
 
@@ -589,8 +591,9 @@ If a tool call surprises you on Linux:
    "is there a bus"), the discovered `DBUS_SESSION_BUS_ADDRESS`, and
    `ffmpeg` availability (for recording).
 2. Check `XDG_SESSION_TYPE`: X11 still has toolkit-specific delivery limits; `wayland`
-   needs `CUA_DRIVER_RS_ENABLE_WAYLAND=1` for the native backend,
-   else XWayland.
+   uses the native backend on the compositors listed under _Wayland_ above,
+   else XWayland unless `CUA_DRIVER_RS_ENABLE_WAYLAND=1`. `doctor` names the
+   route in use.
 3. **Empty AT-SPI tree** (`get_window_state` returns `degraded:true`): in
    order of likelihood: (a) the daemon isn't on the desktop session bus
    (headless / container / `runuser` / root-against-user-session; see

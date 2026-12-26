@@ -13,6 +13,8 @@
 //! * a stated truncation line when the walk hit the `max_elements` budget,
 //! * with `since: <snapshot_id>`, only the rows that changed against that
 //!   snapshot, falling back to a full read when the snapshot is unknown.
+//! * `capture_id=<id>` on the text header when this read registered a capture,
+//!   next to `snapshot_id` and `ui_tree_revision` when those are present.
 //!
 //! `full_output: true` restores the full tree and structured payload (both
 //! representations, all metadata, the platform walk caps), with snapshot identity
@@ -22,12 +24,11 @@
 //! the same `- [N] Role "label" ...` shape, so it also sees display-only rows
 //! (static text) that the structured `elements` array omits.
 
+use crate::element_token::{format_snapshot_id, parse_snapshot_handle};
+use crate::observations::{Observations, ReadLog, SnapshotPayload};
 use crate::protocol::{Content, ToolResult};
 use crate::walk_defaults::{WalkDefaults, WalkLimits};
 use serde_json::{json, Value};
-use std::collections::VecDeque;
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
 /// Default accessibility-node budget for a model-facing read. The platform
 /// walkers default to 2 000 (macOS) or 5 000 (Windows, Linux) nodes, which
@@ -41,12 +42,6 @@ const STATIC_TEXT_CHARS: usize = 500;
 /// Text a user reads but cannot edit, on macOS, Windows and Linux.
 const STATIC_TEXT_ROLES: [&str; 5] = ["AXStaticText", "Text", "label", "static", "paragraph"];
 
-/// Snapshots remembered per (pid, window) for `since`.
-const STORE_PER_WINDOW: usize = 8;
-/// Snapshots remembered across all windows.
-const STORE_TOTAL: usize = 32;
-/// A remembered snapshot stops being a valid `since` baseline after this long.
-const STORE_TTL: Duration = Duration::from_secs(15 * 60);
 /// Largest old-rows x new-rows product for the full LCS table.
 const DIFF_CELL_LIMIT: usize = 6_000_000;
 /// A diff larger than this share (percent) of the full markdown is not worth
@@ -301,15 +296,33 @@ pub struct ViewKey {
 }
 
 pub struct ViewContext<'a> {
-    pub pid: i64,
+    pub pid: i32,
     pub window_id: u64,
     pub key: ViewKey,
     /// Describes the focused element, called only for a `no change` answer.
     pub focus_probe: Option<&'a dyn Fn() -> Option<String>>,
 }
 
-/// Shape a finished `get_window_state` payload in place.
-pub fn apply(
+impl ViewContext<'_> {
+    fn window(&self) -> (i32, u64) {
+        (self.pid, self.window_id)
+    }
+}
+
+/// Shape a finished `get_window_state` payload in place, and record with
+/// `store` what it printed.
+pub fn apply<S: SnapshotPayload>(
+    store: &Observations<S>,
+    opts: &ViewOptions,
+    ctx: &ViewContext<'_>,
+    content: &mut [Content],
+    structured: &mut Value,
+) {
+    shape(store, opts, ctx, content, structured);
+}
+
+fn shape(
+    reads: &dyn ReadLog,
     opts: &ViewOptions,
     ctx: &ViewContext<'_>,
     content: &mut [Content],
@@ -321,27 +334,22 @@ pub fn apply(
         .get("tree_markdown")
         .and_then(Value::as_str)
         .filter(|_| opts.tree_read)
-        .map(|md| {
-            crate::ui_tree_revision::record(
-                ctx.pid,
-                ctx.window_id,
-                &ctx.key,
-                structured.get("snapshot_id").and_then(Value::as_str),
-                md,
-            )
-        });
+        .map(|md| reads.revise(ctx.window(), &ctx.key, md));
     if let Some(revision) = revision {
         structured[crate::ui_tree_revision::UI_TREE_REVISION_ARG] = json!(revision);
     }
     // Publish identity even for full_output and empty trees. It comes from the
     // completed structured result, never a guessed or not-yet-published id.
+    // capture_id is included when this read registered one, including a
+    // capture-only read that has no snapshot_id and no tree revision.
+    let capture_id = registered_capture_id(structured);
     let sid = structured.get("snapshot_id").and_then(Value::as_str);
     let shot_size = structured
         .get("screenshot_width")
         .and_then(Value::as_u64)
         .zip(structured.get("screenshot_height").and_then(Value::as_u64))
         .filter(|&(w, h)| w > 0 && h > 0);
-    if sid.is_some() || revision.is_some() || shot_size.is_some() {
+    if sid.is_some() || revision.is_some() || shot_size.is_some() || capture_id.is_some() {
         for part in content.iter_mut() {
             if let Content::Text { text, .. } = part {
                 if text.starts_with("window_id=") {
@@ -357,6 +365,9 @@ pub fn apply(
                     }
                     if let Some(revision) = revision {
                         identity.push_str(&format!(" ui_tree_revision={revision}"));
+                    }
+                    if let Some(capture_id) = &capture_id {
+                        identity.push_str(&format!(" capture_id={capture_id}"));
                     }
                     if !identity.is_empty() {
                         text.insert_str(end, &identity);
@@ -389,6 +400,7 @@ pub fn apply(
         .get("snapshot_id")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let current = snapshot_id.as_deref().and_then(parse_snapshot_handle);
     // Read before the rows are dropped. Diffs and revisions keep comparing
     // whole texts, so a change past the cut still shows as a changed row.
     let long_texts = long_static_texts(structured);
@@ -396,7 +408,8 @@ pub fn apply(
     // `since:"latest"` names this window's most recent read of the same view.
     let since_resolved = opts.since.as_deref().map(|since| {
         if since.eq_ignore_ascii_case(SINCE_LATEST) {
-            latest_snapshot(ctx, snapshot_id.as_deref()).unwrap_or_default()
+            let latest = reads.latest_text(ctx.window(), &ctx.key, current);
+            latest.map(format_snapshot_id).unwrap_or_default()
         } else {
             since.to_owned()
         }
@@ -405,11 +418,11 @@ pub fn apply(
         if since.is_empty() {
             SinceOutcome::Fallback("no_baseline")
         } else {
-            resolve_since(since, snapshot_id.as_deref(), &md, ctx)
+            resolve_since(reads, since, snapshot_id.as_deref(), &md, ctx)
         }
     });
-    if let Some(sid) = &snapshot_id {
-        remember(sid, ctx, &md);
+    if let Some(id) = current {
+        reads.remember_text(id, ctx.window(), &ctx.key, &md);
     }
 
     // Header text added to the first line of the tree block.
@@ -526,6 +539,8 @@ pub fn apply(
             }
         }
     }
+    // A capture-only or empty-tree read has no tree block to rewrite. The
+    // capture, snapshot, and revision ids were already stamped on the header above.
     rewrite_tree_block(content, &md, &header_extra, &shown);
     drop_walk_diagnostics(opts, structured);
 }
@@ -637,6 +652,33 @@ fn append_to_tree_block(content: &mut [Content], line: &str) {
     }
 }
 
+/// `capture_id` already published on this observation, when it is a non-empty string.
+fn registered_capture_id(structured: &Value) -> Option<String> {
+    structured
+        .get("capture_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+/// Add ` capture_id=<id>` to the first line of an observation summary.
+///
+/// `get_window_state` and `get_desktop_state` use the same spelling, so a
+/// text-only MCP host can read the id that `structuredContent` already carries.
+pub fn append_capture_id(summary: &mut String, capture_id: &str) {
+    if capture_id.is_empty() {
+        return;
+    }
+    let field = format!("capture_id={capture_id}");
+    let newline = summary.find('\n').unwrap_or(summary.len());
+    let insertion = if summary[..newline].is_empty() {
+        field
+    } else {
+        format!(" {field}")
+    };
+    summary.insert_str(newline, &insertion);
+}
+
 /// Walk diagnostics cost every read context and no caller acts on them:
 /// `truncated` and the truncation hint (built from them above) already say
 /// when a walk stopped early. `verbose:true` keeps them.
@@ -681,23 +723,6 @@ fn token_hint(snapshot_id: &str, md: &str, truncated: bool) -> String {
     hint
 }
 
-/// The most recent remembered read of this window with the same view key,
-/// other than the read being shaped now.
-fn latest_snapshot(ctx: &ViewContext<'_>, current_id: Option<&str>) -> Option<String> {
-    let guard = store().lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .iter()
-        .rev()
-        .find(|s| {
-            s.pid == ctx.pid
-                && s.window_id == ctx.window_id
-                && s.key == ctx.key
-                && Some(s.snapshot_id.as_str()) != current_id
-                && s.at.elapsed() <= STORE_TTL
-        })
-        .map(|s| s.snapshot_id.clone())
-}
-
 fn fallback_text(reason: &str) -> &'static str {
     match reason {
         "unknown_snapshot" => "unknown or expired snapshot_id",
@@ -715,9 +740,9 @@ fn fallback_text(reason: &str) -> &'static str {
 
 /// Replace the markdown inside the platform's text block with `body`, and add
 /// `header_extra` to the end of that block's first line.
-fn rewrite_tree_block(content: &mut [Content], md: &str, header_extra: &str, body: &str) {
+fn rewrite_tree_block(content: &mut [Content], md: &str, header_extra: &str, body: &str) -> bool {
     if md.is_empty() {
-        return;
+        return false;
     }
     for part in content.iter_mut() {
         let Content::Text { text, .. } = part else {
@@ -742,8 +767,9 @@ fn rewrite_tree_block(content: &mut [Content], md: &str, header_extra: &str, bod
         out.push_str(body);
         out.push_str(suffix);
         *text = out;
-        return;
+        return true;
     }
+    false
 }
 
 fn trim_metadata(opts: &ViewOptions, structured: &mut Value) {
@@ -819,193 +845,8 @@ fn truncation_line(structured: &Value, key: &ViewKey) -> Option<String> {
     ))
 }
 
-// ── snapshot memory for `since` ──────────────────────────────────────────
-
-#[derive(Clone)]
-struct StoredSnapshot {
-    snapshot_id: String,
-    pid: i64,
-    window_id: u64,
-    key: ViewKey,
-    markdown: String,
-    at: Instant,
-}
-
-fn store() -> &'static Mutex<VecDeque<StoredSnapshot>> {
-    static STORE: OnceLock<Mutex<VecDeque<StoredSnapshot>>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(VecDeque::new()))
-}
-
-fn remember(snapshot_id: &str, ctx: &ViewContext<'_>, md: &str) {
-    let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
-    // A screenshot-only read keeps its snapshot id and returns no tree. It
-    // must not erase the rows that snapshot's tokens were read from.
-    if md.trim().is_empty() && guard.iter().any(|s| s.snapshot_id == snapshot_id) {
-        return;
-    }
-    guard.retain(|s| s.snapshot_id != snapshot_id);
-    guard.push_back(StoredSnapshot {
-        snapshot_id: snapshot_id.to_owned(),
-        pid: ctx.pid,
-        window_id: ctx.window_id,
-        key: ctx.key.clone(),
-        markdown: md.to_owned(),
-        at: Instant::now(),
-    });
-    let same_window = |s: &StoredSnapshot| s.pid == ctx.pid && s.window_id == ctx.window_id;
-    while guard.iter().filter(|s| same_window(s)).count() > STORE_PER_WINDOW {
-        if let Some(pos) = guard.iter().position(same_window) {
-            guard.remove(pos);
-        }
-    }
-    while guard.len() > STORE_TOTAL {
-        guard.pop_front();
-    }
-}
-
-/// One row of an earlier read, as that read rendered it.
-pub(crate) struct StoredRow {
-    pub pid: i64,
-    pub window_id: u64,
-    /// The markdown row, e.g. `- [14] AXButton "Save" [actions=[press]]`.
-    pub line: String,
-}
-
-/// Row `[index]` of the read that produced `snapshot_id`, while that read is
-/// still remembered. Lets a caller holding a stale element token find the
-/// same element again by what it was.
-pub(crate) fn snapshot_row(snapshot_id: &str, index: u64) -> Option<StoredRow> {
-    let snapshot = {
-        let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|s| s.at.elapsed() <= STORE_TTL);
-        guard.iter().find(|s| s.snapshot_id == snapshot_id).cloned()
-    }?;
-    let marker = format!("[{index}] ");
-    let line = snapshot
-        .markdown
-        .lines()
-        .map(str::trim)
-        .find(|line| {
-            line.strip_prefix("- ")
-                .is_some_and(|rest| rest.starts_with(&marker))
-        })?
-        .to_owned();
-    Some(StoredRow {
-        pid: snapshot.pid,
-        window_id: snapshot.window_id,
-        line,
-    })
-}
-
-/// The menu path of row `[index]` of the read that produced `snapshot_id`,
-/// when that row is an item in the app's menu bar: the labels of its
-/// AXMenuBarItem and AXMenuItem ancestors, then its own. `None` for any
-/// other row.
-pub(crate) fn snapshot_menu_path(snapshot_id: &str, index: u64) -> Option<Vec<String>> {
-    let markdown = {
-        let guard = store().lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .iter()
-            .find(|s| s.snapshot_id == snapshot_id && s.at.elapsed() <= STORE_TTL)
-            .map(|s| s.markdown.clone())
-    }?;
-    menu_path_in(&markdown, index)
-}
-
-fn menu_path_in(markdown: &str, index: u64) -> Option<Vec<String>> {
-    let lines: Vec<&str> = markdown.lines().collect();
-    let marker = format!("[{index}] ");
-    let at = lines.iter().position(|line| {
-        line.trim_start()
-            .strip_prefix("- ")
-            .is_some_and(|rest| rest.starts_with(&marker))
-    })?;
-    let indent = |line: &str| line.len() - line.trim_start().len();
-    let item = |line: &str| -> Option<(String, String)> {
-        let rest = line.trim_start().strip_prefix("- ")?;
-        let rest = rest
-            .strip_prefix('[')
-            .and_then(|r| r.split_once("] ").map(|(_, r)| r))
-            .unwrap_or(rest);
-        let (role, rest) = rest.split_once(' ').unwrap_or((rest, ""));
-        let label = rest
-            .trim_start()
-            .strip_prefix('"')
-            .and_then(|r| r.split_once('"').map(|(label, _)| label.to_owned()))
-            .unwrap_or_default();
-        Some((role.to_owned(), label))
-    };
-    let (role, label) = item(lines[at])?;
-    if !matches!(role.as_str(), "AXMenuItem" | "AXMenuBarItem") || label.is_empty() {
-        return None;
-    }
-    let mut path = vec![label];
-    let mut level = indent(lines[at]);
-    for line in lines[..at].iter().rev() {
-        if indent(line) >= level {
-            continue;
-        }
-        level = indent(line);
-        let (role, label) = item(line)?;
-        match role.as_str() {
-            "AXMenuBar" => {
-                path.reverse();
-                return Some(path);
-            }
-            "AXMenuItem" | "AXMenuBarItem" if !label.is_empty() => path.push(label),
-            "AXMenu" => {}
-            _ => return None,
-        }
-    }
-    None
-}
-
-/// Remember a read's markdown as `apply` does, for tests elsewhere in the
-/// crate that drive a fake get_window_state.
-#[cfg(test)]
-#[test]
-fn menu_paths_come_from_the_menu_bar_ancestors() {
-    let md = "- [0] AXWindow \"Doc\"\n  - [3] AXButton \"OK\"\n- [27] AXMenuBar\n  - [700] AXMenuBarItem \"Sheet\" [actions=[press]]\n    - [701] AXMenu\n      - [760] AXMenuItem \"Navigate\" [actions=[press]]\n        - [761] AXMenu\n          - [771] AXMenuItem \"To Next Sheet\" [actions=[press]]\n      - [780] AXMenuItem \"Delete Sheet...\"\n";
-    assert_eq!(
-        menu_path_in(md, 771),
-        Some(vec![
-            "Sheet".to_owned(),
-            "Navigate".to_owned(),
-            "To Next Sheet".to_owned()
-        ])
-    );
-    assert_eq!(
-        menu_path_in(md, 780),
-        Some(vec!["Sheet".to_owned(), "Delete Sheet...".to_owned()])
-    );
-    assert_eq!(menu_path_in(md, 3), None, "not a menu item");
-    assert_eq!(menu_path_in(md, 999), None);
-}
-
-#[cfg(test)]
-#[test]
-fn a_screenshot_only_read_keeps_the_remembered_rows() {
-    remember_for_test("s7e570001", 4, 5, "- [9] AXButton \"Send\"\n");
-    remember_for_test("s7e570001", 4, 5, "");
-    assert!(snapshot_row("s7e570001", 9).is_some_and(|row| row.line.contains("Send")));
-}
-
-#[cfg(test)]
-pub(crate) fn remember_for_test(snapshot_id: &str, pid: i64, window_id: u64, markdown: &str) {
-    let ctx = ViewContext {
-        pid,
-        window_id,
-        key: ViewKey {
-            query: None,
-            max_elements: DEFAULT_MAX_ELEMENTS,
-            max_depth: None,
-        },
-        focus_probe: None,
-    };
-    remember(snapshot_id, &ctx, markdown);
-}
-
 fn resolve_since(
+    reads: &dyn ReadLog,
     since: &str,
     current_id: Option<&str>,
     md: &str,
@@ -1014,18 +855,13 @@ fn resolve_since(
     if current_id.is_none() {
         return SinceOutcome::Fallback("no_snapshot");
     }
-    let found = {
-        let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|s| s.at.elapsed() <= STORE_TTL);
-        guard.iter().find(|s| s.snapshot_id == since).cloned()
-    };
-    let Some(old) = found else {
+    let Some(old) = parse_snapshot_handle(since).and_then(|id| reads.text(id)) else {
         return SinceOutcome::Fallback("unknown_snapshot");
     };
-    if old.pid != ctx.pid || old.window_id != ctx.window_id {
+    if (old.pid, old.window_id) != ctx.window() {
         return SinceOutcome::Fallback("other_window");
     }
-    if old.key != ctx.key {
+    if old.view != ctx.key {
         return SinceOutcome::Fallback("view_changed");
     }
     match diff_markdown(&old.markdown, md) {
@@ -1413,6 +1249,20 @@ impl DiffReport {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// One runtime's store per test, which owns its thread.
+        static READS: Observations<()> = Observations::new();
+    }
+
+    fn apply(
+        opts: &ViewOptions,
+        ctx: &ViewContext<'_>,
+        content: &mut [Content],
+        structured: &mut Value,
+    ) {
+        READS.with(|reads| super::apply(reads, opts, ctx, content, structured));
+    }
+
     fn opts(args: Value) -> ViewOptions {
         ViewOptions::from_args(&args).unwrap()
     }
@@ -1758,6 +1608,92 @@ mod tests {
         assert!(text.contains("row [1] is \"s000000a1:1\""));
         assert!(!text.contains("this read stops at row"));
         assert!(text.ends_with(OLD));
+        assert!(!text.contains("capture_id="));
+    }
+
+    #[test]
+    fn header_includes_capture_id_beside_snapshot_id() {
+        let (mut content, mut s) = payload("s000000b1", OLD);
+        s["capture_id"] = json!("cap_00000001");
+        apply(&opts(json!({})), &ctx(7301), &mut content, &mut s);
+        let text = text_of(&content);
+        let revision = s["ui_tree_revision"].as_u64().unwrap();
+        assert!(text.starts_with(&format!(
+            "window_id=7 pid=9 size=10x10 elements=4 snapshot_id=s000000b1 ui_tree_revision={revision} capture_id=cap_00000001\n"
+        )));
+        assert!(text.contains("element_token for row [N] = s000000b1:N"));
+        assert_eq!(s["capture_id"], "cap_00000001");
+        assert_eq!(s["snapshot_id"], "s000000b1");
+        assert_eq!(s["tree_markdown"], OLD);
+    }
+
+    #[test]
+    fn capture_only_header_includes_capture_id_without_a_tree() {
+        let mut content = vec![
+            Content::image_png("AAAA".into()),
+            Content::text("window_id=7 pid=9 size=10x10"),
+        ];
+        let mut structured = json!({
+            "window_id": 7,
+            "pid": 9,
+            "capture_id": "cap_00000001"
+        });
+        apply(&opts(json!({})), &ctx(7302), &mut content, &mut structured);
+        assert_eq!(
+            text_of(&content),
+            "window_id=7 pid=9 size=10x10 capture_id=cap_00000001"
+        );
+        assert_eq!(structured["capture_id"], "cap_00000001");
+    }
+
+    #[test]
+    fn empty_tree_markdown_still_puts_capture_id_on_the_header() {
+        let mut content = vec![Content::text("window_id=7 pid=9 size=10x10 elements=0\n\n")];
+        let mut structured = json!({
+            "window_id": 7,
+            "pid": 9,
+            "snapshot_id": "s000000b3",
+            "tree_markdown": "",
+            "capture_id": "cap_00000001",
+            "elements": []
+        });
+        apply(&opts(json!({})), &ctx(7304), &mut content, &mut structured);
+        let revision = structured["ui_tree_revision"].as_u64().unwrap();
+        assert!(text_of(&content).starts_with(&format!(
+            "window_id=7 pid=9 size=10x10 elements=0 snapshot_id=s000000b3 ui_tree_revision={revision} capture_id=cap_00000001\n"
+        )));
+        assert_eq!(structured["capture_id"], "cap_00000001");
+        assert_eq!(structured["snapshot_id"], "s000000b3");
+    }
+
+    #[test]
+    fn blank_capture_id_is_left_off_the_header() {
+        let (mut content, mut s) = payload("s000000b2", OLD);
+        s["capture_id"] = json!("");
+        apply(&opts(json!({})), &ctx(7303), &mut content, &mut s);
+        let text = text_of(&content);
+        let revision = s["ui_tree_revision"].as_u64().unwrap();
+        assert!(text.starts_with(&format!(
+            "window_id=7 pid=9 size=10x10 elements=4 snapshot_id=s000000b2 ui_tree_revision={revision}\n"
+        )));
+        assert!(!text.contains("capture_id="));
+        assert_eq!(s["capture_id"], "");
+    }
+
+    #[test]
+    fn append_capture_id_stays_on_the_summary_header_line() {
+        let mut summary =
+            "desktop screenshot 10x10 px (screen 20x20 px)\nVisible windows:".to_owned();
+        append_capture_id(&mut summary, "cap_00000001");
+        assert_eq!(
+            summary,
+            "desktop screenshot 10x10 px (screen 20x20 px) capture_id=cap_00000001\nVisible windows:"
+        );
+        append_capture_id(&mut summary, "");
+        assert_eq!(
+            summary,
+            "desktop screenshot 10x10 px (screen 20x20 px) capture_id=cap_00000001\nVisible windows:"
+        );
     }
 
     #[test]
@@ -1910,7 +1846,16 @@ mod tests {
         apply(&screenshot_only, &ctx(7202), &mut c1, &mut s1);
         assert!(s1.get("ui_tree_revision").is_none());
         assert!(!text_of(&c1).contains("ui_tree_revision"));
-        assert_eq!(crate::ui_tree_revision::current(9, 7202), Some(first));
+        READS.with(|reads| {
+            assert_eq!(reads.revision((9, 7202)), Some(first));
+            // Nor does it erase the rows a token of the same snapshot names.
+            for md in [OLD, ""] {
+                reads.remember_text(0xc3b3, (9, 7202), &ctx(7202).key, md);
+            }
+            assert!(reads
+                .text(0xc3b3)
+                .is_some_and(|text| &*text.markdown == OLD));
+        });
 
         let (mut c2, mut s2) = payload("s0000c3b5", "");
         apply(&opts(json!({})), &ctx(7202), &mut c2, &mut s2);
@@ -1927,7 +1872,7 @@ mod tests {
     #[test]
     fn a_query_that_matches_nothing_says_so() {
         // What a backend renders when its filtered tree is empty.
-        let (mut content, mut s) = payload("s000000i1", "");
+        let (mut content, mut s) = payload("s00000091", "");
         s["element_count"] = json!(150);
         apply(
             &opts(json!({})),
@@ -1938,7 +1883,7 @@ mod tests {
         let text = text_of(&content);
         let revision = s["ui_tree_revision"].as_u64().unwrap();
         assert!(text.starts_with(&format!(
-            "window_id=7 pid=9 size=10x10 elements=4 snapshot_id=s000000i1 ui_tree_revision={revision}\n"
+            "window_id=7 pid=9 size=10x10 elements=4 snapshot_id=s00000091 ui_tree_revision={revision}\n"
         )));
         assert!(
             text.contains("0 of 150 elements match query \"Build|Reload\"."),
@@ -1951,7 +1896,7 @@ mod tests {
     fn a_zero_match_line_follows_a_walk_note() {
         // macOS appends its walk note to the (empty) filtered tree.
         let md = "\n⚠️ PARTIAL TREE: walk stopped";
-        let (mut content, mut s) = payload("s000000i2", md);
+        let (mut content, mut s) = payload("s00000092", md);
         apply(
             &opts(json!({})),
             &query_ctx(7031, "Settings"),
@@ -1966,7 +1911,7 @@ mod tests {
 
     #[test]
     fn a_full_output_read_still_says_its_query_matched_nothing() {
-        let (mut content, mut s) = payload("s000000i5", "");
+        let (mut content, mut s) = payload("s00000095", "");
         let before = s.clone();
         apply(
             &opts(json!({"full_output": true})),
@@ -1994,7 +1939,7 @@ mod tests {
 
     #[test]
     fn a_query_with_matches_and_a_read_without_query_add_no_line() {
-        let (mut content, mut s) = payload("s000000i3", OLD);
+        let (mut content, mut s) = payload("s00000093", OLD);
         apply(
             &opts(json!({})),
             &query_ctx(7032, "Save"),
@@ -2002,7 +1947,7 @@ mod tests {
             &mut s,
         );
         assert!(!text_of(&content).contains("elements match query"));
-        let (mut content, mut s) = payload("s000000i4", "");
+        let (mut content, mut s) = payload("s00000094", "");
         apply(&opts(json!({})), &ctx(7033), &mut content, &mut s);
         assert!(!text_of(&content).contains("elements match query"));
     }
@@ -2010,7 +1955,7 @@ mod tests {
     #[test]
     fn text_snapshot_identity_resolves_and_rejects_stale_targets() {
         use crate::element_token::{format_snapshot_id, ResolvedElement};
-        use crate::snapshot_store::{SnapshotPayload, SnapshotStore};
+        use crate::observations::{Observations, SnapshotPayload};
         struct Rows;
         impl SnapshotPayload for Rows {
             type Element = usize;
@@ -2026,7 +1971,7 @@ mod tests {
             json!({"full_output": true}),
             json!({"tree_format": "elements"}),
         ] {
-            let store = SnapshotStore::new();
+            let store = Observations::new();
             let id = store.publish(9, 7, Rows);
             let sid = format_snapshot_id(id);
             let (mut content, mut structured) = payload(&sid, OLD);
@@ -2257,8 +2202,8 @@ mod tests {
         };
         let edited = OLD.replace("\"a\"", "\"ab\"");
         for (window, format, [id1, id2, id3]) in [
-            (7020, "elements", ["s000000g1", "s000000g2", "s000000g3"]),
-            (7021, "both", ["s000000h1", "s000000h2", "s000000h3"]),
+            (7020, "elements", ["s00000071", "s00000072", "s00000073"]),
+            (7021, "both", ["s00000081", "s00000082", "s00000083"]),
         ] {
             let (mut c1, mut s1) = read(id1, OLD);
             apply(

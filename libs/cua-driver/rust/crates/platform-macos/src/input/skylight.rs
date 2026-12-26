@@ -11,9 +11,10 @@
 //! Symbols are resolved at first use. When one is missing its function reports
 //! failure, and event posts fall back to the public `CGEvent::post_to_pid`.
 
+use crate::focus::front::Turn;
+use crate::focus::held_app::ActivationLease;
+use crate::key_focus_guard::KEY_FOCUS;
 use core_graphics::geometry::CGPoint;
-use cua_driver_core::desktop_state::foreground::ActivationLease;
-use cua_driver_core::desktop_state::foreground::Turn;
 use cua_driver_core::desktop_state::{desktop, Dispatch, Mode, Window, Worker};
 use cua_driver_core::pacing::poll_until;
 use libc::pid_t;
@@ -26,6 +27,11 @@ use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 type Psn = [u8; 8];
+/// Opaque ProcessSerialNumber returned by [`activate_without_raise_with_psn`]
+/// so the matching defocus record can skip re-querying WindowServer for the
+/// same window's owner and PSN.
+#[derive(Clone, Copy)]
+pub(crate) struct WindowPsn(Psn);
 /// A synthetic event record for a process's Carbon event queue.
 type Record = [u8; 0xF8];
 
@@ -344,15 +350,21 @@ const KEY_RECORD_SETTLE: Duration = Duration::from_millis(120);
 /// Returns `true` when every record was posted. Whether the app acted on them
 /// is for the caller to confirm.
 pub fn post_window_key_records(pid: pid_t, current: Option<u32>, target: u32) -> bool {
-    desktop().end_detached();
+    KEY_FOCUS.end_detached();
+    let Some(psn) = psn_of_window(target, pid) else {
+        crate::apps::invalidate_frontmost_pid_cache();
+        return false;
+    };
     let mut ok = true;
     if let Some(current) = defocused(current, target) {
-        ok &= post_records(pid, target, &[app_activation_record(current, false)]);
+        ok &= post_records_to_psn(&psn, &[app_activation_record(current, false)]);
         std::thread::sleep(KEY_RECORD_SETTLE);
     }
-    ok &= post_records(pid, target, &[app_activation_record(target, true)]);
+    ok &= post_records_to_psn(&psn, &[app_activation_record(target, true)]);
     std::thread::sleep(KEY_RECORD_SETTLE);
-    ok && post_records(pid, target, &make_key_window_records(target))
+    let primed = ok && post_records_to_psn(&psn, &make_key_window_records(target));
+    crate::apps::invalidate_frontmost_pid_cache();
+    primed
 }
 
 /// The window the key records defocus first: none when it is `target`, since a
@@ -451,7 +463,32 @@ pub(crate) fn enter_exact_window_key_for_toolkit(
     target_wid: u32,
     toolkit: Option<crate::input::pointer_toolkit::PointerReadingToolkit>,
 ) -> Result<WindowKeyScope, String> {
+    enter_exact_window_key_for_toolkit_with_focused(pid, target_wid, toolkit, None)
+}
+
+/// Like [`enter_exact_window_key_for_toolkit`], reusing `known_focused` (when
+/// freshly captured in the same request under a connected observer with an
+/// unchanged `DesktopState::epoch`) for non-VCL apps when it already matches
+/// `target_wid`.
+pub(crate) fn enter_exact_window_key_for_toolkit_with_focused(
+    pid: pid_t,
+    target_wid: u32,
+    toolkit: Option<crate::input::pointer_toolkit::PointerReadingToolkit>,
+    known_focused: Option<crate::ax::exact_target::AxWindowId>,
+) -> Result<WindowKeyScope, String> {
     let require_element_window = toolkit_requires_focused_element(toolkit);
+    if !require_element_window {
+        if let Some(focused) = known_focused.filter(|w| w.is(target_wid)) {
+            return Ok(WindowKeyScope {
+                pid,
+                target: target_wid,
+                previous: Some(focused.own),
+                order_before: Vec::new(),
+                primed: KeyPrime::AlreadyKey,
+                activation: None,
+            });
+        }
+    }
     match enter_exact_window_key_once(pid, target_wid, require_element_window) {
         Err(_)
             if first_run_blocker(pid, target_wid)
@@ -749,10 +786,9 @@ impl ManagedDisplaySpaces {
     }
 }
 
-/// Safety TTL for cached managed-display Space metadata in case a process does
-/// not receive `NSWorkspaceActiveSpaceDidChangeNotification` or a Space is
-/// added without switching to it.
-const MANAGED_SPACE_CACHE_TTL: Duration = Duration::from_secs(5);
+/// Safety TTL for cached managed-display Space metadata while workspace Space,
+/// session-activation, and display-reconfiguration observers are installed.
+const MANAGED_SPACE_CACHE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 struct CachedManagedSpaces {
@@ -764,6 +800,7 @@ struct CachedManagedSpaces {
 struct ManagedSpaceCache {
     generation: u64,
     entry: Option<CachedManagedSpaces>,
+    observer_installed: bool,
 }
 
 impl ManagedSpaceCache {
@@ -771,12 +808,20 @@ impl ManagedSpaceCache {
         Self {
             generation: 0,
             entry: None,
+            observer_installed: false,
         }
     }
 
     fn invalidate(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.entry = None;
+    }
+
+    fn mark_observer_installed(&mut self) {
+        if !self.observer_installed {
+            self.observer_installed = true;
+            self.invalidate();
+        }
     }
 }
 
@@ -798,6 +843,42 @@ fn lock_managed_space_cache(
 /// session activation).
 pub(crate) fn invalidate_space_cache() {
     lock_managed_space_cache(managed_space_cache()).invalidate();
+    crate::windows::invalidate_window_description_cache();
+}
+
+fn cached_all_displays_single_space_at(
+    cache: &Mutex<ManagedSpaceCache>,
+    ttl: Duration,
+    now: Instant,
+) -> bool {
+    let guard = lock_managed_space_cache(cache);
+    if !guard.observer_installed {
+        return false;
+    }
+    let Some(entry) = guard.entry.as_ref() else {
+        return false;
+    };
+    let age = now
+        .checked_duration_since(entry.fetched_at)
+        .unwrap_or(Duration::ZERO);
+    age < ttl && entry.managed.all_displays_single_space
+}
+
+fn install_active_space_observers_with(
+    cache: &Mutex<ManagedSpaceCache>,
+    install_workspace_observers: impl FnOnce(),
+    register_display_callback: impl FnOnce() -> bool,
+) -> bool {
+    install_workspace_observers();
+    if register_display_callback() {
+        // Mark installed only after both workspace and display-reconfiguration
+        // observers are registered so no Space or display transition is missed
+        // between installation and the first cached read.
+        lock_managed_space_cache(cache).mark_observer_installed();
+        true
+    } else {
+        false
+    }
 }
 
 fn ensure_active_space_observer() {
@@ -807,24 +888,44 @@ fn ensure_active_space_observer() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
         use objc2_app_kit::{NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification};
-        use objc2_foundation::{NSNotification, NSOperationQueue};
+        use objc2_foundation::{NSNotification, NSOperationQueue, NSString};
         use std::ptr::NonNull;
 
-        let queue = unsafe { NSOperationQueue::new() };
-        unsafe { queue.setMaxConcurrentOperationCount(1) };
-        let block = block2::RcBlock::new(|_note: NonNull<NSNotification>| {
-            invalidate_space_cache();
-        });
-        std::mem::forget(unsafe {
-            NSWorkspace::sharedWorkspace()
-                .notificationCenter()
-                .addObserverForName_object_queue_usingBlock(
-                    Some(NSWorkspaceActiveSpaceDidChangeNotification),
-                    None,
-                    Some(&queue),
-                    &block,
-                )
-        });
+        install_active_space_observers_with(
+            managed_space_cache(),
+            || {
+                let queue = unsafe { NSOperationQueue::new() };
+                unsafe { queue.setMaxConcurrentOperationCount(1) };
+                let workspace_center =
+                    unsafe { NSWorkspace::sharedWorkspace().notificationCenter() };
+                let active_space_block = block2::RcBlock::new(|_note: NonNull<NSNotification>| {
+                    invalidate_space_cache();
+                });
+                std::mem::forget(unsafe {
+                    workspace_center.addObserverForName_object_queue_usingBlock(
+                        Some(NSWorkspaceActiveSpaceDidChangeNotification),
+                        None,
+                        Some(&queue),
+                        &active_space_block,
+                    )
+                });
+                let session_active =
+                    NSString::from_str("NSWorkspaceSessionDidBecomeActiveNotification");
+                let session_active_block =
+                    block2::RcBlock::new(|_note: NonNull<NSNotification>| {
+                        invalidate_space_cache();
+                    });
+                std::mem::forget(unsafe {
+                    workspace_center.addObserverForName_object_queue_usingBlock(
+                        Some(&session_active),
+                        None,
+                        Some(&queue),
+                        &session_active_block,
+                    )
+                });
+            },
+            crate::capture::ensure_display_reconfiguration_callback,
+        );
     });
 }
 
@@ -838,26 +939,28 @@ where
     N: Fn() -> Instant,
     F: FnOnce() -> (Option<u64>, ManagedDisplaySpaces),
 {
-    let generation = {
+    let (generation, should_store) = {
         let guard = lock_managed_space_cache(cache);
-        let current = now();
-        if let Some(entry) = guard.entry.as_ref() {
-            let age = current
-                .checked_duration_since(entry.fetched_at)
-                .unwrap_or(Duration::ZERO);
-            if age < ttl {
-                return (entry.current_space_id, Arc::clone(&entry.managed));
+        if guard.observer_installed {
+            let current = now();
+            if let Some(entry) = guard.entry.as_ref() {
+                let age = current
+                    .checked_duration_since(entry.fetched_at)
+                    .unwrap_or(Duration::ZERO);
+                if age < ttl {
+                    return (entry.current_space_id, Arc::clone(&entry.managed));
+                }
             }
         }
-        guard.generation
+        (guard.generation, guard.observer_installed)
     };
     let (current_space_id, managed) = fetch();
-    let cacheable = !managed.display_current_space.is_empty();
+    let cacheable = should_store && !managed.display_current_space.is_empty();
     let managed = Arc::new(managed);
     if cacheable {
         let fetched_at = now();
         let mut guard = lock_managed_space_cache(cache);
-        if guard.generation == generation {
+        if guard.generation == generation && guard.observer_installed {
             guard.entry = Some(CachedManagedSpaces {
                 fetched_at,
                 current_space_id,
@@ -1078,6 +1181,35 @@ impl SpaceQuery {
 
     pub(crate) fn current_space_id(&self) -> Option<u64> {
         self.current_space_id
+    }
+
+    /// Return `true` when the event-invalidated managed-display Space cache is
+    /// already warm (within `MANAGED_SPACE_CACHE_TTL` with observers installed)
+    /// and reports that every managed display has exactly one Space.
+    ///
+    /// Performs zero WindowServer, SkyLight, or AppKit calls.
+    pub(crate) fn cached_all_displays_single_space() -> bool {
+        cached_all_displays_single_space_at(
+            managed_space_cache(),
+            MANAGED_SPACE_CACHE_TTL,
+            Instant::now(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_single_space_cache_for_test(single_space: bool) {
+        let mut guard = lock_managed_space_cache(managed_space_cache());
+        guard.observer_installed = true;
+        guard.generation = guard.generation.wrapping_add(1);
+        let mut managed = ManagedDisplaySpaces::default();
+        managed.display_current_space.insert("Main".into(), 1);
+        managed.space_to_display_current_space.insert(1, 1);
+        managed.all_displays_single_space = single_space;
+        guard.entry = Some(CachedManagedSpaces {
+            fetched_at: Instant::now(),
+            current_space_id: Some(1),
+            managed: Arc::new(managed),
+        });
     }
 
     /// True when every managed display has exactly one Space and it matches
@@ -1334,15 +1466,28 @@ pub fn release_key_focus(theft_id: i32) -> i32 {
 /// Deliberately skips `SLPSSetFrontProcessWithOptions`: omitting it keeps
 /// Chromium's user-activation gate open. The user's front app receives nothing.
 pub fn activate_without_raise(pid: pid_t, wid: u32) -> bool {
-    desktop().end_detached();
-    post_records(pid, wid, &[app_activation_record(wid, true)])
+    activate_without_raise_with_psn(pid, wid).is_some()
+}
+
+/// Like [`activate_without_raise`], returning the target window's resolved PSN
+/// on success so [`restore_focus_after_without_raise_with_psn`] can send the
+/// matching defocus record without repeating `SLSGetWindowOwner` and
+/// `SLSGetConnectionPSN`.
+pub(crate) fn activate_without_raise_with_psn(pid: pid_t, wid: u32) -> Option<WindowPsn> {
+    KEY_FOCUS.end_detached();
+    let psn = psn_of_window(wid, pid);
+    let ok = psn.is_some_and(|psn| post_records_to_psn(&psn, &[app_activation_record(wid, true)]));
+    crate::apps::invalidate_frontmost_pid_cache();
+    ok.then_some(psn).flatten().map(WindowPsn)
 }
 
 /// Undo [`post_window_key_records`] for an app that was never frontmost: post
 /// only the defocus record (0x0d, 0x8a=2) for `wid` to `pid`, so the app
 /// stops believing it is active. The user's front app receives nothing.
 pub fn post_app_defocus_record(pid: pid_t, wid: u32) -> bool {
-    post_records(pid, wid, &[app_activation_record(wid, false)])
+    let ok = post_records(pid, wid, &[app_activation_record(wid, false)]);
+    crate::apps::invalidate_frontmost_pid_cache();
+    ok
 }
 
 /// Reverse [`activate_without_raise`] once a background click is delivered:
@@ -1355,26 +1500,65 @@ pub fn restore_focus_after_without_raise(
     target_pid: pid_t,
     target_wid: u32,
 ) -> bool {
+    restore_focus_after_without_raise_with_psn(
+        previous_pid,
+        previous_key_wid,
+        target_pid,
+        target_wid,
+        None,
+    )
+}
+
+/// Like [`restore_focus_after_without_raise`], reusing `target_psn` from
+/// [`activate_without_raise_with_psn`] when available so the defocus record
+/// skips repeating window-owner/PSN lookup and targets the exact process that
+/// was activated.
+pub(crate) fn restore_focus_after_without_raise_with_psn(
+    previous_pid: pid_t,
+    previous_key_wid: Option<u32>,
+    target_pid: pid_t,
+    target_wid: u32,
+    target_psn: Option<WindowPsn>,
+) -> bool {
+    crate::apps::invalidate_frontmost_pid_cache();
     let Some(previous_wid) = previous_key_wid.or_else(|| key_window_of_pid(previous_pid)) else {
         return false;
     };
-    let defocused = post_app_defocus_record(target_pid, target_wid);
-    post_records(
+    let defocused = match target_psn {
+        Some(psn) => {
+            let ok = post_records_to_psn(&psn.0, &[app_activation_record(target_wid, false)]);
+            crate::apps::invalidate_frontmost_pid_cache();
+            ok
+        }
+        None => post_app_defocus_record(target_pid, target_wid),
+    };
+    let restored = post_records(
         previous_pid,
         previous_wid,
         &[app_activation_record(previous_wid, true)],
-    ) && defocused
+    ) && defocused;
+    crate::apps::invalidate_frontmost_pid_cache();
+    restored
+}
+
+/// Post `records` to an already-resolved `psn`, stopping at the first one
+/// WindowServer rejects.
+fn post_records_to_psn(psn: &Psn, records: &[Record]) -> bool {
+    let Some(post) = post_event_record_fn() else {
+        return false;
+    };
+    records
+        .iter()
+        .all(|record| note_post_status(unsafe { post(psn, record) }))
 }
 
 /// Post `records` to the process that owns `wid` (`pid`), stopping at the
 /// first one WindowServer rejects.
 fn post_records(pid: pid_t, wid: u32, records: &[Record]) -> bool {
-    let (Some(post), Some(psn)) = (post_event_record_fn(), psn_of_window(wid, pid)) else {
+    let Some(psn) = psn_of_window(wid, pid) else {
         return false;
     };
-    records
-        .iter()
-        .all(|record| note_post_status(unsafe { post(&psn, record) }))
+    post_records_to_psn(&psn, records)
 }
 
 /// The focus and defocus records are AppKit's own application events: type
@@ -1543,7 +1727,9 @@ pub fn set_front_process_persistently(target_pid: pid_t, target_wid: u32) -> boo
     };
     // kCPSNoWindows = 0x400. Supplying the exact target window still makes
     // that window's process frontmost while avoiding a broad all-window raise.
-    unsafe { set(&psn, target_wid, 0x400) == 0 }
+    let ok = unsafe { set(&psn, target_wid, 0x400) == 0 };
+    crate::apps::invalidate_frontmost_pid_cache();
+    ok
 }
 
 /// Make one exact application window native-key and frontmost.
@@ -1570,7 +1756,9 @@ pub fn return_key_to(pid: pid_t, wid: u32) -> bool {
     // kCPSUserGenerated = 0x200. Unlike kCPSNoWindows, this permits AppKit to
     // establish the requested native key window before it validates NSMenu.
     let fronted = unsafe { set(&psn, wid, 0x200) } == 0;
-    fronted && post_records(pid, wid, &make_key_window_records(wid))
+    let ok = fronted && post_records_to_psn(&psn, &make_key_window_records(wid));
+    crate::apps::invalidate_frontmost_pid_cache();
+    ok
 }
 
 /// Best-effort assistance for an already pid-addressed delivery. Without
@@ -1741,6 +1929,49 @@ pub fn with_foreground_hid_activation_prepared(
     with_activation(target_pid, target_wid, true, prepare, action).map(|_| ())
 }
 
+/// Like [`with_foreground_hid_activation`], for callers that already verified
+/// `target_wid` belongs to `target_pid` in the same request. Skips the
+/// duplicate leading `describe_window` IPC and still confirms live ownership
+/// against `lookup_window_psn(target_wid)` (falling back to `check_window_owner`
+/// on mismatch, missing window, or unavailable SPI for identical errors).
+pub(crate) fn with_foreground_hid_activation_verified_owner(
+    target_pid: pid_t,
+    target_wid: u32,
+    action: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    with_activation_using_owner(
+        target_pid,
+        target_wid,
+        true,
+        true,
+        || crate::windows::resolve_window_owner(target_pid, target_wid),
+        || Ok(()),
+        action,
+    )
+    .map(|_| ())
+}
+
+/// Like [`with_foreground_hid_activation_prepared`], skipping the duplicate
+/// leading `describe_window` IPC when the caller already verified ownership
+/// in the same request while still confirming live ownership via PSN lookup.
+pub(crate) fn with_foreground_hid_activation_prepared_verified_owner(
+    target_pid: pid_t,
+    target_wid: u32,
+    prepare: impl FnOnce() -> anyhow::Result<()>,
+    action: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    with_activation_using_owner(
+        target_pid,
+        target_wid,
+        true,
+        true,
+        || crate::windows::resolve_window_owner(target_pid, target_wid),
+        prepare,
+        action,
+    )
+    .map(|_| ())
+}
+
 fn front_psn() -> Option<Psn> {
     let mut psn = Psn::default();
     (unsafe { front_process_fn()?(&mut psn) } == 0 && psn != Psn::default()).then_some(psn)
@@ -1822,7 +2053,10 @@ impl ForegroundTargetError {
                 "message": message,
             }),
         };
-        cua_driver_core::protocol::ToolResult::error(&message).with_structured(structured)
+        cua_driver_core::protocol::ToolResult::error(format!(
+            "{message}; call list_windows for a current pid and window_id"
+        ))
+        .with_structured(structured)
     }
 }
 
@@ -1879,16 +2113,60 @@ fn with_activation(
         pid,
         wid,
         hid,
+        false,
         || crate::windows::resolve_window_owner(pid, wid),
         prepare,
         action,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_activation_psn_with(
+    pid: pid_t,
+    wid: u32,
+    hid: bool,
+    owner_preverified: bool,
+    lookup: WindowPsnLookup,
+    psn_pid: impl FnOnce(Psn) -> Option<pid_t>,
+    owner_of: impl FnOnce() -> crate::windows::WindowOwner,
+    fallback_by_pid: impl FnOnce() -> Option<Psn>,
+) -> Result<Option<Psn>, ForegroundTargetError> {
+    match lookup {
+        WindowPsnLookup::Found(psn) => {
+            if hid && owner_preverified && psn_pid(psn) != Some(pid) {
+                check_window_owner_from(pid, wid, owner_of())?;
+                return Err(ForegroundTargetError::WindowNotFound {
+                    pid,
+                    window_id: wid,
+                });
+            }
+            Ok(Some(psn))
+        }
+        WindowPsnLookup::Missing => {
+            if hid {
+                check_window_owner_from(pid, wid, owner_of())?;
+                return Err(ForegroundTargetError::WindowNotFound {
+                    pid,
+                    window_id: wid,
+                });
+            }
+            Ok(None)
+        }
+        WindowPsnLookup::Unavailable => {
+            if hid && owner_preverified {
+                check_window_owner_from(pid, wid, owner_of())?;
+            }
+            Ok(fallback_by_pid())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn with_activation_using_owner(
     pid: pid_t,
     wid: u32,
     hid: bool,
+    owner_preverified: bool,
     owner_of: impl Fn() -> crate::windows::WindowOwner,
     prepare: impl FnOnce() -> anyhow::Result<()>,
     action: impl FnOnce() -> anyhow::Result<()>,
@@ -1896,32 +2174,30 @@ fn with_activation_using_owner(
     use crate::ax::bindings::{focused_window_id_of_pid, inline_editor_open};
     let context = Dispatch::current();
     context.check()?;
-    if hid {
+    if hid && !owner_preverified {
         check_window_owner_from(pid, wid, owner_of())?;
     }
     let direct = cua_driver_core::desktop_state::DesktopMode::foreground();
     let turn = (!direct).then(Turn::take);
     let (Some(set), Some(previous)) = (set_front_process_fn(), front_psn()) else {
+        if hid && owner_preverified {
+            check_window_owner_from(pid, wid, owner_of())?;
+        }
         anyhow::ensure!(!hid, "foreground HID delivery is unavailable");
         prepare()?;
         action()?;
         return Ok(false);
     };
-    let psn = match lookup_window_psn(wid) {
-        WindowPsnLookup::Found(psn) => Some(psn),
-        WindowPsnLookup::Missing => {
-            if hid {
-                check_window_owner_from(pid, wid, owner_of())?;
-                return Err(ForegroundTargetError::WindowNotFound {
-                    pid,
-                    window_id: wid,
-                }
-                .into());
-            }
-            None
-        }
-        WindowPsnLookup::Unavailable => process_psn_for_pid(pid),
-    };
+    let psn = resolve_activation_psn_with(
+        pid,
+        wid,
+        hid,
+        owner_preverified,
+        lookup_window_psn(wid),
+        pid_of,
+        &owner_of,
+        || process_psn_for_pid(pid),
+    )?;
     let Some(psn) = psn else {
         anyhow::ensure!(!hid, "foreground HID delivery is unavailable");
         prepare()?;
@@ -1967,7 +2243,7 @@ fn with_activation_using_owner(
         return Ok(true);
     }
     let previous_pid =
-        front_process_pid().ok_or_else(|| anyhow::anyhow!("unknown prior front process"))?;
+        pid_of(previous).ok_or_else(|| anyhow::anyhow!("unknown prior front process"))?;
     let previous_key = if previous_pid == pid {
         current_key
     } else {
@@ -1998,6 +2274,7 @@ fn with_activation_using_owner(
                 return Ok(());
             }
             let status = unsafe { set(&previous, prior.id as u32, 0x400) };
+            crate::apps::invalidate_frontmost_pid_cache();
             // `_SLPSSetFrontProcessWithOptions` moves the front process, not
             // AppKit's key window; restoring a sibling window of the same app
             // must explicitly make and raise the prior window key again.
@@ -2029,6 +2306,7 @@ fn with_activation_using_owner(
         let key_wid = current_key.filter(|w| w.is(wid)).map_or(wid, |w| w.own);
         let front = || {
             let status = unsafe { set(&psn, key_wid, 0x400) };
+            crate::apps::invalidate_frontmost_pid_cache();
             make_exact_window_key(pid, key_wid);
             crate::ax::bindings::raise_exact_window_of_pid(pid, key_wid);
             status == 0
@@ -2190,6 +2468,7 @@ mod tests {
             42,
             122,
             true,
+            false,
             || WindowOwner::Unknown,
             || panic!("prepare must not run for a closed window"),
             || panic!("action must not run for a closed window"),
@@ -2213,6 +2492,7 @@ mod tests {
             42,
             122,
             true,
+            false,
             || WindowOwner::ForeignPid {
                 owner_pid: 99,
                 owner_app_name: "OtherApp".into(),
@@ -2252,6 +2532,122 @@ mod tests {
             check_window_owner_from(42, 122, WindowOwner::SamePid),
             Ok(())
         );
+    }
+
+    #[test]
+    fn resolve_activation_psn_preverified_owner_checks_live_pid_and_falls_back() {
+        use crate::windows::WindowOwner;
+
+        let target_psn = [0, 0, 0, 0, 0, 0, 0, 1];
+        let foreign_psn = [0, 0, 0, 0, 0, 0, 0, 2];
+
+        // Matching live PSN pid skips describe_window (owner_of) completely.
+        assert_eq!(
+            resolve_activation_psn_with(
+                42,
+                100,
+                true,
+                true,
+                WindowPsnLookup::Found(target_psn),
+                |_| Some(42),
+                || panic!("matching live PSN pid must skip owner_of"),
+                || panic!("fallback_by_pid must not run"),
+            ),
+            Ok(Some(target_psn))
+        );
+
+        // Mismatched live PSN pid consults owner_of for exact WindowPidMismatch.
+        let mut owner_calls = 0usize;
+        assert_eq!(
+            resolve_activation_psn_with(
+                42,
+                100,
+                true,
+                true,
+                WindowPsnLookup::Found(foreign_psn),
+                |_| Some(99),
+                || {
+                    owner_calls += 1;
+                    WindowOwner::ForeignPid {
+                        owner_pid: 99,
+                        owner_app_name: "OtherApp".into(),
+                    }
+                },
+                || None,
+            ),
+            Err(ForegroundTargetError::WindowPidMismatch {
+                pid: 42,
+                window_id: 100,
+                owner_pid: 99,
+                owner_app_name: "OtherApp".into(),
+            })
+        );
+        assert_eq!(owner_calls, 1);
+
+        // Mismatched PSN where owner_of raced to SamePid still fails closed.
+        assert_eq!(
+            resolve_activation_psn_with(
+                42,
+                100,
+                true,
+                true,
+                WindowPsnLookup::Found(foreign_psn),
+                |_| None,
+                || WindowOwner::SamePid,
+                || None,
+            ),
+            Err(ForegroundTargetError::WindowNotFound {
+                pid: 42,
+                window_id: 100,
+            })
+        );
+
+        // Missing window consults owner_of and fails closed.
+        assert_eq!(
+            resolve_activation_psn_with(
+                42,
+                100,
+                true,
+                true,
+                WindowPsnLookup::Missing,
+                |_| panic!("missing window has no PSN"),
+                || WindowOwner::Unknown,
+                || None,
+            ),
+            Err(ForegroundTargetError::WindowNotFound {
+                pid: 42,
+                window_id: 100,
+            })
+        );
+
+        // Unavailable SPI with owner_preverified re-runs owner_of before fallback.
+        let mut unavail_owner_calls = 0usize;
+        assert_eq!(
+            resolve_activation_psn_with(
+                42,
+                100,
+                true,
+                true,
+                WindowPsnLookup::Unavailable,
+                |_| panic!("unavailable SPI has no PSN"),
+                || {
+                    unavail_owner_calls += 1;
+                    WindowOwner::SamePid
+                },
+                || Some(target_psn),
+            ),
+            Ok(Some(target_psn))
+        );
+        assert_eq!(unavail_owner_calls, 1);
+    }
+
+    #[test]
+    fn enter_exact_window_key_with_focused_reuses_matching_non_vcl_window() {
+        let focused = crate::ax::exact_target::AxWindowId::window(77);
+        let scope = enter_exact_window_key_for_toolkit_with_focused(42, 77, None, Some(focused))
+            .expect("matching non-VCL focused window returns AlreadyKey without AX IPC");
+        assert_eq!(scope.primed, KeyPrime::AlreadyKey);
+        assert!(!scope.posted_records());
     }
 
     #[test]
@@ -2748,7 +3144,11 @@ mod key_prime_tests {
 
     #[test]
     fn managed_space_cache_hits_invalidates_expires_and_tracks_single_space() {
-        use super::{managed_spaces_snapshot_with, ManagedDisplaySpaces, ManagedSpaceCache};
+        use super::{
+            install_active_space_observers_with, lock_managed_space_cache, managed_space_cache,
+            managed_spaces_snapshot_with, CachedManagedSpaces, ManagedDisplaySpaces,
+            ManagedSpaceCache, MANAGED_SPACE_CACHE_TTL,
+        };
         use std::collections::HashMap;
         use std::sync::Mutex;
         use std::time::{Duration, Instant};
@@ -2779,7 +3179,47 @@ mod key_prime_tests {
         let t0 = Instant::now();
         let clock = Cell::new(t0);
         let fetches = Cell::new(0u32);
-        let ttl = Duration::from_secs(5);
+        let ttl = MANAGED_SPACE_CACHE_TTL;
+        assert_eq!(ttl, Duration::from_secs(60));
+
+        // Before observer installation, reads always fetch live and do not cache.
+        for _ in 0..2 {
+            let (sid, _) = managed_spaces_snapshot_with(
+                &cache,
+                ttl,
+                || clock.get(),
+                || {
+                    fetches.set(fetches.get() + 1);
+                    (Some(1), single.clone())
+                },
+            );
+            assert_eq!(sid, Some(1));
+        }
+        assert_eq!(fetches.get(), 2);
+        assert!(lock_managed_space_cache(&cache).entry.is_none());
+
+        // Failed display-reconfiguration registration keeps caching disabled.
+        assert!(!install_active_space_observers_with(
+            &cache,
+            || {},
+            || false
+        ));
+        let _ = managed_spaces_snapshot_with(
+            &cache,
+            ttl,
+            || clock.get(),
+            || {
+                fetches.set(fetches.get() + 1);
+                (Some(1), single.clone())
+            },
+        );
+        assert_eq!(fetches.get(), 3);
+        assert!(!lock_managed_space_cache(&cache).observer_installed);
+        assert!(lock_managed_space_cache(&cache).entry.is_none());
+
+        // Once workspace and display-reconfiguration observers succeed, caching is active.
+        assert!(install_active_space_observers_with(&cache, || {}, || true));
+        assert!(lock_managed_space_cache(&cache).observer_installed);
 
         // Empty (failed) parses are not cached.
         let _ = managed_spaces_snapshot_with(
@@ -2802,17 +3242,19 @@ mod key_prime_tests {
         );
         assert_eq!(sid, Some(1));
         assert!(m.all_displays_single_space);
-        assert_eq!(fetches.get(), 2);
+        assert_eq!(fetches.get(), 5);
 
-        // Hit within TTL.
-        clock.set(t0 + Duration::from_secs(4));
-        let (sid2, _) = managed_spaces_snapshot_with(
-            &cache,
-            ttl,
-            || clock.get(),
-            || panic!("space cache must hit within TTL"),
-        );
-        assert_eq!(sid2, Some(1));
+        // Hit within TTL (including past the former 5 s boundary).
+        for elapsed in [4, 10, 59] {
+            clock.set(t0 + Duration::from_secs(elapsed));
+            let (sid2, _) = managed_spaces_snapshot_with(
+                &cache,
+                ttl,
+                || clock.get(),
+                || panic!("space cache must hit within TTL at {elapsed}s"),
+            );
+            assert_eq!(sid2, Some(1));
+        }
 
         // Explicit invalidation forces refetch and blocks stale concurrent writer.
         cache.lock().unwrap().invalidate();
@@ -2836,7 +3278,7 @@ mod key_prime_tests {
             },
         );
         assert_eq!(sid3, Some(2));
-        assert_eq!(fetches.get(), 4);
+        assert_eq!(fetches.get(), 7);
 
         // TTL expiry refreshes.
         clock.set(clock.get() + ttl);
@@ -2850,7 +3292,22 @@ mod key_prime_tests {
             },
         );
         assert_eq!(sid4, Some(1));
-        assert_eq!(fetches.get(), 5);
+        assert_eq!(fetches.get(), 8);
+
+        // Display-reconfiguration callback invalidates the global managed-space cache.
+        let before_generation = {
+            let mut global = lock_managed_space_cache(managed_space_cache());
+            global.entry = Some(CachedManagedSpaces {
+                fetched_at: t0,
+                current_space_id: Some(1),
+                managed: std::sync::Arc::new(single),
+            });
+            global.generation
+        };
+        crate::capture::trigger_display_reconfiguration_for_test();
+        let global = lock_managed_space_cache(managed_space_cache());
+        assert_ne!(global.generation, before_generation);
+        assert!(global.entry.is_none());
     }
 
     #[test]

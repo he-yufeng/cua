@@ -26,6 +26,16 @@ impl<T> Outcome<T> {
         result.transpose().map_or(Self::NotApplicable, Self::from)
     }
 
+    /// `run` when the route `applies` to this session, whose answer is final.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn when(applies: bool, run: impl FnOnce() -> anyhow::Result<T>) -> Self {
+        if applies {
+            run().into()
+        } else {
+            Self::NotApplicable
+        }
+    }
+
     pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> Outcome<U> {
         match self {
             Self::Done(value) => Outcome::Done(f(value)),
@@ -302,10 +312,13 @@ impl Desktop {
         )
     }
 
-    pub(crate) fn capture_window(self, xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
-        self.capture_window_image_with_overlay_report(xid, pid)?
-            .0
-            .into_png()
+    pub(crate) fn capture_window(
+        self,
+        xid: u64,
+        pid: Option<u32>,
+    ) -> anyhow::Result<CapturedImage> {
+        self.capture_window_image_with_overlay_report(xid, pid)
+            .map(|(image, _)| image)
     }
 
     pub(crate) fn capture_window_image_with_overlay_report(

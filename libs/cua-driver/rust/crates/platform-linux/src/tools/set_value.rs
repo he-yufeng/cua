@@ -146,7 +146,7 @@ impl super::backend::Native {
             }
             return ToolResult::error(format!(
                 "set_value: element [{idx}] has no accessibility write route and no keyboard \
-                 fallback is available: {detail}."
+                 fallback is available: {detail}. Click the field, then use type_text."
             ))
             .with_structured(structured);
         }
@@ -263,7 +263,8 @@ fn no_such_option_result(idx: usize, error: &anyhow::Error) -> ToolResult {
         .unwrap_or(&detail)
         .to_owned();
     ToolResult::error(format!(
-        "set_value: element [{idx}] has {detail}; nothing was changed."
+        "set_value: element [{idx}] has {detail}; nothing was changed. Use an option's exact title \
+         from get_window_state."
     ))
     .with_structured(json!({ "code": "option_not_found", "detail": detail, "effect": "none" }))
 }
@@ -656,6 +657,7 @@ mod set_value_tests {
                     checks.fetch_add(1, Ordering::SeqCst);
                     async move { check_windows_result(&args, Err(anyhow::anyhow!("no display"))) }
                 },
+                None,
             )
             .await;
         assert_eq!(missing_token.is_error, Some(true));
@@ -675,6 +677,7 @@ mod set_value_tests {
                     checks.fetch_add(1, Ordering::SeqCst);
                     async move { check_windows_result(&args, Err(anyhow::anyhow!("no display"))) }
                 },
+                None,
             )
             .await;
         assert_eq!(bad_value.is_error, Some(true));
@@ -729,6 +732,7 @@ mod set_value_tests {
                     checks.fetch_add(1, Ordering::SeqCst);
                     async move { check_windows_result(&args, Err(anyhow::anyhow!("no display"))) }
                 },
+                None,
             )
             .await;
         assert_eq!(refused.is_error, Some(true));
